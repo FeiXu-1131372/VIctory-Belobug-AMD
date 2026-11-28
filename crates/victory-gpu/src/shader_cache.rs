@@ -148,6 +148,18 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw_in_slot() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV_SLOT=1");
         }
+        // And the switches for the console's wave64 programs on a host of 32-lane waves
+        // (`victory_shader::emit`'s `VICTORY_WAVE64_PORT`, `VICTORY_LOOPS_WAVE`,
+        // `VICTORY_LDS_FIRST_INIT`). Only when set, so the translations cached without them
+        // keep their key.
+        for name in ["VICTORY_WAVE64_PORT", "VICTORY_LOOPS_WAVE", "VICTORY_LDS_FIRST_INIT"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

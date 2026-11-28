@@ -682,10 +682,23 @@ mod tests {
                 // Within a jump's reach of the stubs' room once there is one: the first loop
                 // patched places it, and a page farther than 2 GB from it is not patched (the
                 // "a jump" assert failed now and then with other tests allocating meanwhile).
-                let room = (*STUBS.lock().unwrap_or_else(|e| e.into_inner())).map(|(place, _)| place);
-                let page = match room {
-                    Some(place) => near(place).unwrap_or(0),
-                    None => VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize,
+                // With no room yet, this test makes it near its own page under the lock, so that
+                // a test running beside it cannot place the room 2 GB away in between.
+                let page = {
+                    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+                    match *stubs {
+                        Some((place, _)) => {
+                            drop(stubs);
+                            near(place).unwrap_or(0)
+                        }
+                        None => {
+                            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                            if page != 0 {
+                                *stubs = near(page).map(|place| (place, 0));
+                            }
+                            page
+                        }
+                    }
                 };
                 assert_ne!(page, 0);
                 // A function of (start, end): the start in rax, the end in its register, the

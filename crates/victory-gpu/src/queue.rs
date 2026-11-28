@@ -1107,6 +1107,11 @@ fn frame_ends() {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
         }
+        // (The frame allocator's journal, `VICTORY_ALLOC_JOURNAL=1`: the
+        // guards take its blocks back.)
+        if switch == "VICTORY_ALLOC_TRUST" && was && !will {
+            crate::port_alloc::untrusting();
+        }
     });
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1118,6 +1123,12 @@ fn frame_ends() {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
             crate::cores::settle();
+        }
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_CHAIN_PRIORITY") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::settle_ranks();
         }
     }
 }

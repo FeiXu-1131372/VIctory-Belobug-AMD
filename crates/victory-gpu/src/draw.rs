@@ -198,6 +198,16 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether every texture picked by index that a look finds changed after
+/// its upload is said in the log, not the first 200 and then one in a
+/// thousand (`VICTORY_RECHECK_SAY_ALL=1`; off, a diagnostic). Run 116's
+/// people drawn black came within a second before such a burst; run 115
+/// had said its 200 before its own turn, so it could not be compared.
+fn every_change_said() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SAY_ALL").is_some_and(|v| v == "1"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2457,7 +2467,7 @@ impl State {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                if n < 200 || n.is_multiple_of(1000) || every_change_said() {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -2474,6 +2484,8 @@ impl State {
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
                         changed = n + 1,
+                        // The frame it was found in, to line up with pictures by frame.
+                        frame,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
                 }

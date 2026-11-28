@@ -275,6 +275,76 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// Whether the threads the frame waits on are ranked above those whose work
+/// is ahead of it (`VICTORY_CHAIN_PRIORITY=1`; off by default while it is
+/// measured; it can join `VICTORY_AB`). On: the wide threads, whose jobs the
+/// submitting thread waits for, above normal (as the submitting thread is,
+/// `queue::behind`); the threads that translate lists below normal. Off:
+/// both normal, as before.
+///
+/// Why: run 120 found that 83-95 % of what the submitting thread does reaches
+/// the frame, and timeline tl-1128b put about 10 ms a frame of the frame's
+/// chain on the wide threads' jobs and 2 ms on threads woken and not yet
+/// running. Meanwhile the eight list threads ran about 26 ms a frame each and
+/// held about 0.1 ms of that chain, and `[beside-1128]` found 14 of our
+/// threads asking for the 12 fast logical processors. Equal priorities share
+/// those processors evenly among them. Shared code; on AMD the same threads
+/// exist, not tried there.
+fn chain_priority() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CHAIN_PRIORITY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CHAIN_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// Threads ranked by [`chain_priority`]: a handle of each, and whether its
+/// work is ahead of the frame's chain (else on it).
+static RANKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The priority [`chain_priority`] gives a thread whose work is `ahead` of
+/// the frame's chain, or on it.
+fn ranked_priority(on: bool, ahead: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    match (on, ahead) {
+        (false, _) => THREAD_PRIORITY_NORMAL,
+        (true, true) => THREAD_PRIORITY_BELOW_NORMAL,
+        (true, false) => THREAD_PRIORITY_ABOVE_NORMAL,
+    }
+}
+
+/// The calling thread is ranked by [`chain_priority`] from now on: `ahead`,
+/// its work is ahead of what the frame waits for (lists translated); else the
+/// frame's chain waits on it (the wide threads).
+pub(crate) fn rank(what: &str, ahead: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+    // SAFETY: our own thread; the handle stays open.
+    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be ranked (VICTORY_CHAIN_PRIORITY)");
+        return;
+    }
+    let mut ranked = RANKED.lock().unwrap_or_else(|e| e.into_inner());
+    ranked.push((thread as usize, ahead));
+    let on = chain_priority();
+    // SAFETY: a handle kept open with the right to set this.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, ranked_priority(on, ahead)) };
+}
+
+/// The ranked threads get what [`chain_priority`] says now (it may have
+/// changed with `VICTORY_AB`, the one caller).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_ranks() {
+    let on = chain_priority();
+    let ranked = RANKED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(thread, ahead) in ranked.iter() {
+        // SAFETY: handles kept open with the right to set this.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, ranked_priority(on, ahead)) };
+    }
+    tracing::info!(on, threads = ranked.len(), "threads ranked by the frame's chain (VICTORY_CHAIN_PRIORITY)");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

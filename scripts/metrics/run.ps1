@@ -101,7 +101,23 @@ if (-not $Force) {
     }
 }
 $lockLine = "run {0} pid {1} since {2}" -f $Label, $PID, (Get-Date).ToString('o')
-Set-Content -LiteralPath $busy -Value $lockLine -Encoding UTF8
+if ($Force) {
+    Set-Content -LiteralPath $busy -Value $lockLine -Encoding UTF8
+} else {
+    # Taken only if absent, in one step: a build that took the lock between the check above
+    # and here keeps it (00:43, 29 Nov: a run wrote over a build's lock a second after it).
+    # A stale lock found above is removed first.
+    if (Test-Path $busy) { Remove-Item -LiteralPath $busy -Force -ErrorAction SilentlyContinue }
+    try {
+        $lockFile = [System.IO.File]::Open($busy, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        $lockBytes = [System.Text.Encoding]::UTF8.GetBytes($lockLine + "`r`n")
+        $lockFile.Write($lockBytes, 0, $lockBytes.Length)
+        $lockFile.Close()
+    } catch [System.IO.IOException] {
+        Write-Host "$busy was taken just now ($(Get-Content $busy -ErrorAction SilentlyContinue | Select-Object -First 1))" -ForegroundColor Yellow
+        exit 4
+    }
+}
 try {
 
 # The switches every run carries, plus the caller's.

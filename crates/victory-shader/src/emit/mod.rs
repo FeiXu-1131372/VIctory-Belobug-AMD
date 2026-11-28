@@ -473,7 +473,172 @@ pub fn emit(
 }
 
 /// [`emit`], and the wave size the translated program requires of the host.
+///
+/// `VICTORY_WAVE64_PORT=1`: a console wave64 compute program on a host of 32-lane waves that
+/// nothing else translates for waves of 32 (refused with [`lower::NO_WAVES_OF_32`], or where
+/// not every lane runs) gets one more form ([`emit_ported`]). Programs that translate without
+/// it are given what they were given, and a host of 64-lane waves never gets there. Unset (or
+/// any other value): off.
 fn emit_waved(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let today = emit_waved_plain(c, native, p, st, io, res);
+    // A program that does not translate with the loops' branches taken per host wave
+    // ([`loops_wave`]) is tried once more without them.
+    let today = if matches!(today, Err(ShaderError::Unsupported { .. })) && loops_wave(native) {
+        let was = LOOPS_OFF.replace(true);
+        let again = emit_waved_plain(c, native, p, st, io, res);
+        LOOPS_OFF.set(was);
+        match again {
+            Ok(r) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE-LOOPS left out: the program translates without them");
+                }
+                Ok(r)
+            }
+            Err(_) => today,
+        }
+    } else {
+        today
+    };
+    let refused = matches!(&today, Err(ShaderError::Unsupported { what, .. })
+        if *what == lower::NO_WAVES_OF_32 || lower::needs_every_lane(what));
+    if !(refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 && wave64_port_on()) {
+        return today;
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let again = lower::with_wave64_port(|| emit_ported(c, native, p, why));
+    if why {
+        match &again {
+            Ok((_, wave)) => eprintln!("WAVE64-PORT wave {wave:?}"),
+            Err(e) => eprintln!("WAVE64-PORT {e}"),
+        }
+    }
+    match again {
+        Ok((shader, wave)) if wave != Some(64) => Ok((shader, wave)),
+        _ => today,
+    }
+}
+
+/// `VICTORY_WAVE64_PORT=1` ([`emit_waved`]). Read once.
+fn wave64_port_on() -> bool {
+    #[cfg(all(test, windows))]
+    if let Some(on) = TEST_WAVE64_PORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PORT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// A test's `VICTORY_WAVE64_PORT` for its own thread.
+    pub(super) static TEST_WAVE64_PORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The form `VICTORY_WAVE64_PORT=1` gives a console wave64 compute program on a host of
+/// 32-lane waves that has no other form for waves of 32: the program with the fewest skips
+/// left (as `emit_waved_plain`'s wave-wide form takes it, but keeping the skips around loops
+/// that would not end with no lane left, [`ir::without_skips_kept`]), its per-lane branches
+/// around cross-lane code taken wave-wide ([`widen`]) in groups of several console waves too,
+/// whose host waves then meet per console wave ([`lower::with_pair_meetings`]); the loops'
+/// branches taken by each host wave together ([`emit_program`]) unless the program translates
+/// only without that ([`LOOPS_OFF`]). Called inside [`lower::with_wave64_port`]. No list of
+/// programs chooses who gets it: every program that gets this far does.
+fn emit_ported(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // the forms, with fewest skips first, that pass the stages [`widen`] takes them through
+    let passes = |p: &ir::Program| -> bool {
+        let stages = || -> Result<(), ShaderError> {
+            let st = structure::structure(p)?;
+            io::raise(p, native)?;
+            resource::track(p, &native.layout, native.stage, Some(&st))?;
+            Ok(())
+        };
+        stages().is_ok()
+    };
+    let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+    let bases = [
+        if deep_on { ir::without_skips_kept(p, true, true) } else { None },
+        ir::without_skips_kept(p, false, true),
+        ir::without_early_outs(p),
+    ];
+    let base = bases.iter().flatten().find(|f| passes(f)).unwrap_or(p);
+    let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+    let first = widen(c, native, base, why, true);
+    if done(&first) {
+        return first;
+    }
+    // (some programs translate only without the loops' branches taken per host wave)
+    let was = LOOPS_OFF.replace(true);
+    let again = widen(c, native, base, why, true);
+    LOOPS_OFF.set(was);
+    if done(&again) {
+        if why {
+            eprintln!("WAVE-LOOPS left out: the program translates without them");
+        }
+        return again;
+    }
+    first
+}
+
+thread_local! {
+    /// The second try of [`emit_waved`] and [`emit_ported`]: the loops' branches not taken
+    /// per host wave ([`loops_wave`] off).
+    static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Which programs get the branches that close or leave their loops taken by each host wave
+/// together where cross-lane code depends on the wave ([`emit_program`]),
+/// `VICTORY_LOOPS_WAVE`, on a host of 32-lane waves only (a host of 64-lane waves is given
+/// what it was given, whatever the switch says):
+/// - `1`: console wave64 compute programs;
+/// - `2`: every compute program;
+/// - `0`: none, not in `VICTORY_WAVE64_PORT=1`'s form either;
+/// - unset (or any other value): none, but for `VICTORY_WAVE64_PORT=1`'s form
+///   ([`emit_ported`]), which takes them for its console wave64 programs.
+///
+/// Off by default: it changes the translations of programs that translate without it.
+fn loops_wave(native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs || lower::host_max_wave() != 32 || LOOPS_OFF.get() {
+        return false;
+    }
+    #[cfg(all(test, windows))]
+    if let Some(v) = TEST_LOOPS_WAVE.get() {
+        return v == 2 || v == 1 && native.wave64;
+    }
+    static SWITCH: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let switch = *SWITCH.get_or_init(|| match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        _ => None,
+    });
+    match switch {
+        Some(0) => false,
+        Some(1) => native.wave64,
+        Some(2) => true,
+        _ => native.wave64 && lower::wave64_port(),
+    }
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// A test's `VICTORY_LOOPS_WAVE` for its own thread.
+    pub(super) static TEST_LOOPS_WAVE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`emit_waved`] without its tries for `VICTORY_LOOPS_WAVE` and `VICTORY_WAVE64_PORT=1`.
+fn emit_waved_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -603,7 +768,7 @@ fn emit_waved(
                 forms[0].1.as_ref().map(|f| &f.0),
                 Some(p),
             ];
-            bases.into_iter().flatten().next().map(|base| widen(c, native, base, why))
+            bases.into_iter().flatten().next().map(|base| widen(c, native, base, why, false))
         };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
@@ -700,7 +865,7 @@ fn emit_waved(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -778,12 +943,15 @@ thread_local! {
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// such a branch would wait for threads that never come. With `groups`
+/// (`VICTORY_WAVE64_PORT=1`, [`emit_ported`]) groups of whole console waves too: the host
+/// waves of each console wave meet on their own there ([`lower::with_pair_meetings`]).
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
+    groups: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -793,6 +961,7 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -801,13 +970,22 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    // (several console waves to a group, each two host waves: they meet per console wave)
+    let pairs = groups
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = if pairs {
+            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+        } else {
+            emit_program(c, native, p, &st, &io, &res)
+        };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -820,7 +998,8 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around(&st, &needs)
+        let around = || lower::branches_around(&st, &needs);
+        let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -835,8 +1014,76 @@ fn widen(
     }
 }
 
-/// The translated program, and the wave size it requires of the host.
+/// The translated program, and the wave size it requires of the host ([`emit_program_plain`]).
+/// With [`loops_wave`] (`VICTORY_LOOPS_WAVE`, or inside `VICTORY_WAVE64_PORT=1`'s form), a
+/// program that comes out depending on the host's waves is translated once more with the
+/// per-lane branches that close or leave its loops taken by each host wave together
+/// ([`structure::structure_wide_host`]), and that translation is the one given if it needs
+/// waves of 32 or fewer than the first.
+///
+/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
+/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
+/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
+/// exchange between the halves of a console wave behind the loop saw a part of the wave.
+/// So `water_shading:CS_TransmissionVolumetrics_GenerateTiles`, whose tiles with local lights
+/// may never count themselves in: those tiles of the water keep no light. The second
+/// translation is taken only if it needs fewer waves than the first, or waves of 32: one for
+/// the same waves would forget what the first asked [`widen`] to widen.
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let Ok((_, Some(wave))) = &first else {
+        if why && first.is_ok() {
+            eprintln!("WAVE-LOOPS none: the translation asks the host for no wave size");
+        }
+        return first;
+    };
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        if why {
+            eprintln!("WAVE-LOOPS none: no per-lane branch closes or leaves a loop");
+        }
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    match again {
+        Ok((shader, Some(w))) if w < *wave || w <= 32 => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+            }
+            lower::take_needs();
+            Ok((shader, Some(w)))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+            }
+            lower::set_needs(needs);
+            first
+        }
+    }
+}
+
+/// [`emit_program`] as it is without [`loops_wave`].
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

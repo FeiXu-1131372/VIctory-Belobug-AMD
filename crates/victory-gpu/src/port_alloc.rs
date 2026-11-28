@@ -61,6 +61,15 @@
 //! journal tells their noted parts all the same, so a block the guards took
 //! back an asking late is not lost meanwhile.
 //!
+//! `VICTORY_AB` switches the trust on and off while the title runs, so that
+//! one run measures both in the same scene: under `=1`, with
+//! `VICTORY_ALLOC_TRUST` named there, the journal stands in for the guards
+//! in that switch's phases only, and the guards keep the allocator's blocks
+//! in the others; `VICTORY_ALLOC_KEEP_ONE` named there makes [`keep`] 1 in
+//! its phases ([`trusted`], [`keep`]). The patches, the marks, the notes and
+//! the askings' counts go on in the guards' phases, so those cost a little
+//! more than the default does.
+//!
 //! AMD: off by default, and the patches are byte-checked against this build
 //! of the title, so nothing changes there. Not run on AMD.
 
@@ -94,9 +103,52 @@ fn check() -> bool {
 }
 
 /// Whether the journal stands in for the guards on the allocator's blocks
-/// (`=1`).
+/// (`=1`), now: in `VICTORY_ALLOC_TRUST`'s phases only, if `VICTORY_AB`
+/// names it.
 fn trusted() -> bool {
-    mode() == 1
+    mode() == 1 && switched(&TRUST, "VICTORY_ALLOC_TRUST") != Some(false)
+}
+
+/// The numbers of the journal's switches among `VICTORY_AB`'s, once looked
+/// for: `VICTORY_ALLOC_TRUST` and `VICTORY_ALLOC_KEEP_ONE` (diagnostics; they
+/// go by `VICTORY_AB` only, and have no variable of their own).
+static TRUST: OnceLock<Option<u32>> = OnceLock::new();
+static KEEP_ONE: OnceLock<Option<u32>> = OnceLock::new();
+
+/// Whether `name`, a switch of `VICTORY_AB`'s (its number kept in `bit`),
+/// is on now; `None` if `VICTORY_AB` does not name it (or this is not a
+/// diagnostics build, which has no `VICTORY_AB`).
+fn switched(bit: &OnceLock<Option<u32>>, name: &'static str) -> Option<bool> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        bit.get_or_init(|| crate::ab::bit(name)).map(crate::ab::on)
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = (bit, name);
+        None
+    }
+}
+
+/// The frame before which the journal still tells the allocator's blocks
+/// after `VICTORY_ALLOC_TRUST` went off ([`untrusting`]).
+static DRAIN: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_AB`: `VICTORY_ALLOC_TRUST` goes off at this present (called
+/// before the switch changes). The guards take the allocator's open blocks
+/// back at their next askings, whole; but an asking under way may have left
+/// a block to the journal before the switch changed, and look for it in the
+/// journal after. So the journal goes on telling its blocks for the next two
+/// frames too (in the phase's first second, which the phase's figures leave
+/// out), as well as the guards: more than either alone, nothing less.
+pub fn untrusting() {
+    DRAIN.store(crate::frame::current() + 3, SeqCst);
+}
+
+/// Whether an asking finds the allocator's written blocks in the journal
+/// ([`journaled`]): trusted now, or just after it was ([`untrusting`]).
+fn journal_runs() -> bool {
+    trusted() || (mode() == 1 && crate::frame::current() < DRAIN.load(SeqCst))
 }
 
 /// Over how many of a trusted block's askings a piece handed out counts as
@@ -105,6 +157,10 @@ fn trusted() -> bool {
 /// is found at the next, for about twice the parts reported. (`=2` counts
 /// what each of 1, 2 and 4 would not tell.)
 fn keep() -> u32 {
+    // (`VICTORY_ALLOC_KEEP_ONE`, a switch of `VICTORY_AB`'s: 1 in its phases.)
+    if switched(&KEEP_ONE, "VICTORY_ALLOC_KEEP_ONE") == Some(true) {
+        return 1;
+    }
     static KEEP: OnceLock<u32> = OnceLock::new();
     // Read once, here; anything else is 2.
     *KEEP.get_or_init(|| {
@@ -624,7 +680,7 @@ pub(crate) fn owned_word(word: usize) -> u64 {
 /// these blocks runs meanwhile.
 pub(crate) fn journaled(first: usize, last: usize) -> Vec<(usize, u16)> {
     let mut out = Vec::new();
-    if !trusted() {
+    if !journal_runs() {
         return out;
     }
     let Some(m) = MAPS.get() else { return out };
@@ -771,10 +827,14 @@ pub(crate) fn faulted(at: usize, rip: usize, rsp: usize) {
     let Some(m) = MAPS.get() else { return };
     let Some(block) = m.block_of(at) else { return };
     let owned = m.owns(block);
-    if owned && trusted() {
+    if owned && mode() == 1 {
         // Still guarded, its first write since it became the allocator's:
         // reported whole at its next two askings (the guards leave it open
-        // from now on).
+        // from now on). (In `VICTORY_ALLOC_TRUST`'s off phases too: the
+        // guards tell it whole at their next asking, but a block they leave
+        // open when the switch goes on is the journal's from then on, and
+        // told whole by it likewise. Blocks guarded again meanwhile are told
+        // whole for nothing then, once.)
         m.whole[block].store(2, SeqCst);
     }
     let piece = m.pieces[(at - m.base) / PIECE].load(Relaxed);
@@ -1050,9 +1110,13 @@ pub(crate) fn line(frames: f64) {
     let marked = MARKED.each_ref().map(take);
     let big = LARGE.each_ref().map(take);
     let owned = OWNED.load(Relaxed);
-    let how = if trusted() {
+    let phase = match switched(&TRUST, "VICTORY_ALLOC_TRUST") {
+        Some(on) => format!(" in VICTORY_ALLOC_TRUST's phases of VICTORY_AB (on now: {on})"),
+        None => String::new(),
+    };
+    let how = if mode == 1 {
         format!(
-            "trusted, keep {}: {:.1} journal askings looked at {:.1} of the allocator's blocks and told {:.0} 4 KiB parts written ({:.2} MB; \
+            "trusted{phase}, keep {} now: {:.1} journal askings looked at {:.1} of the allocator's blocks and told {:.0} 4 KiB parts written ({:.2} MB; \
              {:.0} by their marks alone), {:.2} blocks whole",
             keep(),
             journal[0],

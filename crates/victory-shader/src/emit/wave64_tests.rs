@@ -1789,3 +1789,299 @@ fn a_program_left_with_waves_of_64_is_refused_on_a_32_lane_host() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(on_64_lanes(&native, &p).stage, HwStage::Cs);
 }
+
+/// Two console waves in a group of 128 threads. Lane t goes round a per-lane loop
+/// (t >> 4) + 1 times: it writes its sum to LDS and adds that of lane t ^ 63 (in the other host
+/// wave of its console wave) with no barrier between, as one console wave may; after the loop
+/// every lane adds lane 63's sum (`v_readlane_b32`) and stores its own at dword t.
+fn two_console_waves_program() -> NativeProgram {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other half, same wave)
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0: the sum starts at s0 + t
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t >> 4) + 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD834_0000,
+        0x0000_0201, // loop: ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5: the lanes with rounds left
+        0xBF89_FFF7, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xD760_0007,
+        0x0001_7F02, // v_readlane_b32 s7, v2, 63
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// [`two_console_waves_program`] as the console runs it: each wave's lanes in step, writes
+/// before reads.
+fn two_console_waves_expected(s0: u32) -> Vec<u32> {
+    let mut out = vec![0u32; 128];
+    let mut lds = [0u32; 128];
+    for w in 0..2u32 {
+        let lanes = 64 * w..64 * w + 64;
+        let mut sum: Vec<u32> = lanes.clone().map(|t| s0.wrapping_add(t)).collect();
+        for round in 0..8 {
+            let on: Vec<u32> = lanes.clone().filter(|t| round < (t >> 4) + 1).collect();
+            if on.is_empty() {
+                break;
+            }
+            for &t in &on {
+                lds[t as usize] = sum[(t - 64 * w) as usize];
+            }
+            for &t in &on {
+                let k = (t - 64 * w) as usize;
+                sum[k] = sum[k].wrapping_add(lds[(t ^ 63) as usize]);
+            }
+        }
+        let last = sum[63];
+        for t in lanes {
+            out[t as usize] = sum[(t - 64 * w) as usize].wrapping_add(last);
+        }
+    }
+    out
+}
+
+/// `VICTORY_WAVE64_PORT=1`'s form ([`super::emit_ported`]) of [`two_console_waves_program`]:
+/// the loop's branch taken by each console wave as a whole, its host waves meeting per console
+/// wave, waves of 32, and the console's values on a 32-lane card. The two console waves go
+/// round 4 and 8 times: a group barrier in the loop would wait for the threads of the console
+/// wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose console waves
+/// walk a heap each its own way). The program translates without the switch too (each host
+/// wave on its own), and with the switch it keeps that translation: the form is only for
+/// programs refused otherwise.
+#[test]
+fn two_console_waves_of_a_group_meet_per_console_wave_in_the_ports_form() {
+    let native = two_console_waves_program();
+    let (plain, _) = emitted_on_32(&native).unwrap_or_else(|e| panic!("without the switch: {e}"));
+    let was = super::TEST_WAVE64_PORT.replace(Some(true));
+    let same = emitted_on_32(&native);
+    super::TEST_WAVE64_PORT.set(was);
+    let (same, _) = same.unwrap_or_else(|e| panic!("with the switch: {e}"));
+    assert_eq!(same.dxil, plain.dxil, "a program translated without the switch keeps its translation");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let p = crate::spill::build(&native).expect("build");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let r = lower::with_wave64_port(|| super::emit_ported(&c, &native, &p, false));
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = r.unwrap_or_else(|e| panic!("the port's form: {e}"));
+    assert_eq!(wave, Some(32), "waves the card takes");
+    assert_ne!(shader.dxil, plain.dxil);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 7, 0xFFFF_FF00] {
+        let Some(out) = on_a_32_lane_card_dwords(&shader, [s0, 0], 128) else { return };
+        assert_eq!(out, two_console_waves_expected(s0), "s0 = {s0:#x}");
+    }
+    eprintln!("ran on a 32-lane hardware device: both console waves' loops, as the console runs them");
+}
+
+/// [`on_a_32_lane_card`] for the first `dwords` dwords of the UAV.
+fn on_a_32_lane_card_dwords(shader: &HostShader, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
+    {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return None;
+        };
+        if !host.runs_wave32() || host.translation_caps().is_none_or(|(lanes, _)| lanes != 32) {
+            eprintln!("not a host of 32-lane waves; not run");
+            return None;
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    whole_uav(shader, constants, dwords)
+}
+
+/// Which LDS accesses need the host waves of their console wave to meet
+/// ([`lower::LdsOrder`]): before a barrier a lane writes its dword and reads it back (the
+/// order counts); after it the lanes read and add with atomics only (it does not: a read
+/// there may see another lane's atomic, so it is not taken as alike in every lane).
+#[test]
+fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0
+        0xD8D8_0000,
+        0x0400_0001, // ds_read_b32 v4, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0500_0001, // ds_read_b32 v5, v1
+        0xD800_0000,
+        0x0000_0001, // ds_add_u32 v1, v0
+    ];
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order = lower::lds_order(&p, &st);
+    let name = |&(b, i): &(usize, usize)| (p.blocks[b].insts[i].name(), p.blocks[b].insts[i].machine.offset);
+    let mut unordered: Vec<_> = order.unordered.iter().map(name).collect();
+    unordered.sort_unstable_by_key(|x| x.1);
+    let unstable: Vec<_> = order.unstable.iter().map(name).collect();
+    assert_eq!(unordered.iter().map(|x| x.0).collect::<Vec<_>>(), ["ds_read_b32", "ds_add_u32"]);
+    assert_eq!(unstable.iter().map(|x| x.0).collect::<Vec<_>>(), ["ds_read_b32"]);
+    assert!(unordered[0].1 > 0x10, "the read after the barrier");
+}
+
+/// `native` as [`super::emit`] translates it for a host whose waves have `host_wave` lanes at
+/// most, with `VICTORY_LOOPS_WAVE` and `VICTORY_LDS_FIRST_INIT` as `loops` and `init` say.
+fn emitted_with_switches(
+    native: &NativeProgram,
+    host_wave: u32,
+    loops: Option<u8>,
+    init: Option<bool>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let p = crate::spill::build(native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let was_loops = super::TEST_LOOPS_WAVE.replace(loops);
+    let was_init = lower::TEST_LDS_FIRST_INIT.replace(init);
+    let out = super::emit_waved(&c, native, &p, &st, &io, &res);
+    lower::TEST_LDS_FIRST_INIT.set(was_init);
+    super::TEST_LOOPS_WAVE.set(was_loops);
+    lower::TEST_HOST_WAVE.set(was);
+    out
+}
+
+/// A 32-lane console wave whose lane t goes round a per-lane loop (t & 3) + 1 times adding s0
+/// to its v2 (t to begin with); after the loop each lane adds lane 31's v2 (`v_readlane_b32`,
+/// a lane that went round longest) and stores its own at dword t.
+fn loop_then_readlane_program() -> NativeProgram {
+    let words = [
+        0x7E04_0300, // v_mov_b32 v2, v0
+        0x360E_0083, // v_and_b32 v7, 3, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t & 3) + 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+        0x4A04_0400, // loop: v_add_nc_u32 v2, s0, v2
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec_lo, v7, v5: the lanes with rounds left
+        0xBF89_FFFC, // s_cbranch_execnz loop
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0xD760_0007,
+        0x0001_3F02, // v_readlane_b32 s7, v2, 31
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    native_of(&words, false, 32)
+}
+
+/// `VICTORY_LOOPS_WAVE` ([`super::loops_wave`]): unset or `1`, a 32-lane console program is
+/// translated as before; `2`, the branch that closes its per-lane loop is taken by the host
+/// wave together (`waveAnyTrue`), so the lanes that are done wait for lane 31 and the
+/// `v_readlane_b32` after the loop sees the whole wave, as on the console. On a host of
+/// 64-lane waves the switch changes nothing.
+#[test]
+fn a_loop_closed_per_host_wave_with_the_switch_only() {
+    let native = loop_then_readlane_program();
+    let dxil = |host: u32, loops: Option<u8>| {
+        emitted_with_switches(&native, host, loops, None).unwrap_or_else(|e| panic!("emit: {e}"))
+    };
+    let (plain, wave) = dxil(32, None);
+    assert_eq!(wave, Some(32));
+    assert_eq!(dxil(32, Some(1)).0.dxil, plain.dxil, "=1 is for console wave64 programs");
+    assert_eq!(dxil(32, Some(0)).0.dxil, plain.dxil);
+    let (looped, wave) = dxil(32, Some(2));
+    assert_eq!(wave, Some(32));
+    assert_ne!(looped.dxil, plain.dxil, "=2 takes the loop per host wave");
+    assert_eq!(dxil(64, Some(2)).0.dxil, dxil(64, None).0.dxil, "a host of 64-lane waves is left alone");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = looped.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 5, 0xFFFF_FFF0] {
+        let Some(out) = on_a_32_lane_card_dwords(&looped, [s0, 0], 32) else { return };
+        let v2 = |t: u32| t.wrapping_add(((t & 3) + 1).wrapping_mul(s0));
+        let expected: Vec<u32> = (0..32).map(|t| v2(t).wrapping_add(v2(31))).collect();
+        assert_eq!(out, expected, "s0 = {s0:#x}");
+    }
+    eprintln!("ran on a 32-lane hardware device: the lanes read lane 31's value after the loop");
+}
+
+/// A 32-lane console wave of 32 threads: the threads below s0 stay, and of them thread 0
+/// writes 0x1234 to LDS dword 0 (`v_cmpx_eq_u32 exec, 0, v0`: the group's set-up of its
+/// shared memory); then every thread reads dword 0 after a barrier and stores it at dword t.
+fn first_thread_setup_program() -> NativeProgram {
+    let words = [
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0x7DA8_0000, // v_cmpx_gt_u32 exec_lo, s0, v0: the threads below s0
+        0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0: of them thread 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_02FF,
+        0x0000_1234, // v_mov_b32 v2, 0x1234
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0300_0004, // ds_read_b32 v3, v4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_1000,
+        0x8002_0305, // buffer_store_dword v3, v5, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, false, 32);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// `VICTORY_LDS_FIRST_INIT` ([`lower::lds_first_init`]): `1`, thread 0 sets LDS up whether
+/// its lane runs or not, so with s0 = 0 (on the console: no set-up, the dword is what the
+/// group before left) every thread reads 0x1234; unset, the translation is as before; on a
+/// host of 64-lane waves the switch changes nothing.
+#[test]
+fn the_first_threads_set_up_runs_whether_its_lane_does_with_the_switch_only() {
+    let native = first_thread_setup_program();
+    let dxil = |host: u32, init: Option<bool>| {
+        emitted_with_switches(&native, host, None, init).unwrap_or_else(|e| panic!("emit: {e}")).0
+    };
+    let plain = dxil(32, None);
+    assert_eq!(dxil(32, Some(false)).dxil, plain.dxil);
+    let set_up = dxil(32, Some(true));
+    assert_ne!(set_up.dxil, plain.dxil, "=1 sets the dword up from thread 0 alone");
+    assert_eq!(dxil(64, Some(true)).dxil, dxil(64, None).dxil, "a host of 64-lane waves is left alone");
+    for (on, shader) in [(false, &plain), (true, &set_up)] {
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        // (without the switch, s0 = 0 leaves the dword as it was: not asserted)
+        for s0 in [0u32, 1, 32].into_iter().filter(|&s0| on || s0 > 0) {
+            let Some(out) = on_a_32_lane_card_dwords(shader, [s0, 0], 32) else { return };
+            assert_eq!(out, vec![0x1234; 32], "switch {on}, s0 = {s0}");
+        }
+    }
+    eprintln!("ran on a 32-lane hardware device: every thread read thread 0's set-up");
+}

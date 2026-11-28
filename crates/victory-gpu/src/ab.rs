@@ -2,9 +2,13 @@
 //! measures both sides in the same scene. `VICTORY_AB=<seconds>,<switch>[,<switch>..]`:
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations
-//! come one after another, again and again. Each phase's frame times are
+//! come one after another, again and again, every other round in the reverse
+//! order ([`combination`]). Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more.
+//! named here does not go by its own variable any more. Switches joined by
+//! `+` (`VICTORY_AB=30,VICTORY_A+VICTORY_B`) are one group: on and off
+//! together, as one bit, for the effect of the two together at the precision
+//! of one switch.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -36,7 +40,13 @@ pub(crate) fn pick(switch: &str) -> Option<bool> {
 
 /// The number of `switch` among those that change.
 pub(crate) fn bit(switch: &str) -> Option<u32> {
-    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+    group_of(asked()?, switch)
+}
+
+/// The number of the group that holds `switch` (one switch, or several
+/// joined by `+`).
+fn group_of(asked: &Asked, switch: &str) -> Option<u32> {
+    Some(asked.switches.iter().position(|s| s.split('+').any(|one| one.trim() == switch))? as u32)
 }
 
 /// Whether the switch of that number is on now.
@@ -53,6 +63,20 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+}
+
+/// The switches on in phase `number` of `switches`: the phase's place in its
+/// round, counted up in even rounds and down in odd ones. Counted up only, the
+/// last switch was on in the second half of every round alone, and a scene
+/// that grew lighter through each round read as that switch's gain: run 122,
+/// `VICTORY_JOIN_PARTS` -7.2 ms fitted, -1.6 to -1.9 with the scene's draws
+/// taken into account (in its round, 4,774 draws a frame down to 2,063).
+/// Reversed every other round, each combination's mean place in a round is
+/// the same, and a steady drift falls out over two rounds.
+fn combination(number: u64, switches: usize) -> u32 {
+    let n = 1u64 << switches;
+    let place = number % n;
+    (if (number / n).is_multiple_of(2) { place } else { n - 1 - place }) as u32
 }
 
 /// The frames' mean, median and nine tenths.
@@ -94,7 +118,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     if number == p.number {
         return;
     }
-    let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
+    let bits = |number: u64| combination(number, asked.switches.len());
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
@@ -105,8 +129,11 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64
     );
-    for (n, switch) in asked.switches.iter().enumerate() {
-        change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+    // (Each switch of a group on its own: callers know single names.)
+    for (n, group) in asked.switches.iter().enumerate() {
+        for switch in group.split('+').map(str::trim) {
+            change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+        }
     }
     BITS.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
@@ -126,6 +153,24 @@ mod tests {
         assert!(parse("0,VICTORY_A").is_none());
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
+        // Two switches: up, then down, then up again.
+        let order: Vec<u32> = (0..12).map(|n| combination(n, 2)).collect();
+        assert_eq!(order, [0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3]);
+        // Over two rounds every combination's places add up to the same.
+        for switches in 1..=3 {
+            let n = 1u64 << switches;
+            let mut places = vec![0u64; n as usize];
+            for number in 0..2 * n {
+                places[combination(number, switches) as usize] += number % n;
+            }
+            assert!(places.iter().all(|&p| p == n - 1), "{switches}: {places:?}");
+        }
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+        // A group: its switches share one bit; a name inside another does not match.
+        let g = parse("30,VICTORY_A+VICTORY_B, VICTORY_C").unwrap();
+        assert_eq!(g.switches, vec!["VICTORY_A+VICTORY_B".to_string(), "VICTORY_C".to_string()]);
+        assert_eq!((group_of(&g, "VICTORY_A"), group_of(&g, "VICTORY_B"), group_of(&g, "VICTORY_C")), (Some(0), Some(0), Some(1)));
+        assert_eq!(group_of(&g, "VICTORY_A+VICTORY_B"), None);
+        assert_eq!(group_of(&g, "VICTORY_AB"), None);
     }
 }

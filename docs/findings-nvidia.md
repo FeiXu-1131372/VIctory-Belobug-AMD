@@ -1504,6 +1504,36 @@ wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed
 and `LDS_FIRST_INIT` switches (its commit 64d4931), which this tree does not have. They are being ported behind
 switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
 
+### The 64-lane port in the game (`[w64port-1129]`, 125, 126)
+
+The port (`VICTORY_WAVE64_PORT=1`; VIctory-NVIDIA's 4f49709, 89cfae2, 64d4931, 8fc2254 and 4e533e7, ported by a
+subagent): offline, 25 of the 27 compute programs refused on a 32-lane host now translate, and with the switches
+unset all 2,763 translations are unchanged. In the room (125, NVIDIA default, warmed with it): `02384a60fda6f2d0`,
+`369cbe906ea72764`, `5dc3b25986622949` and `6f225b641c5b0708` are bound and run; only `6b82bc7d22016cb5` (more
+group memory than the card has) is still refused. 17.9 fps, within the default's range (16.6-19); no crash. The
+room's shots look as before: these are particle, decal and water programs, which the room hardly has. Kept off
+until a scene with water and particles shows it.
+
+`VICTORY_LOOPS_WAVE=2` on top (126; it changes about 1,000 compute programs, the shadow mask and ray-trace ones among
+them): the player and the bunks in front of her drawn as a smeared, glowing ghost in every shot from the turn on,
+12.67 fps, and the sun's 8-pixel blocks on the far wall as before. So the loop fix is not the blocks' cure, and in
+its widest form it breaks other programs. `=1` (only the console's 64-lane programs) is what the port uses by itself
+and is enough; `=2` stays off. The blocks' lead now: the four tile programs' inputs, not how their loops run.
+
+### People drawn black, and copies stale after a refresh (`[blackppl-1129]`, `[refcheck-1129]`, opus-researcher's, 127, 128)
+
+In 116 one shot showed the player and an inmate near-black (the same moment lit in 115, 98 and 99), within a second
+of a batch of new texture slots found changed 12 frames after their upload. 127 took 16 shots half a second apart
+over the turn (and logged every such change, `VICTORY_RECHECK_SAY_ALL=1`): the people are lit in all of them, and
+that run's batch came at the window step, not in the burst. 116's black shot was taken at or before its batch's
+upload, not inside the 12 frames after it, so "stale after upload" does not fit the timing; "drawn before the new
+textures are on the card" may [guess]. Parked; the warning now names its frame, to match frame shots in a later run.
+
+`VICTORY_REFRESH_CHECK=1` (after each refresh trusted to the watch or the guards, the first 256 bytes of every
+64 KiB block compared with title memory), 150 s in the room at 7.8 fps under the check: no copy stale three times
+in a row. So writes the watch misses are not behind the missing people and still faces, as far as the sample sees;
+the 0x1c8 pipelines stay the lead.
+
 ### More windows in mapped card memory, and a core of its own (`[winroom-1128]`, `[lanecore-1128]`, 112, 113 against 111)
 
 Both opus-innovator's. `VICTORY_WINDOWS_ROOM_PERCENT=90` (new, default 80: the line under which windows go to
@@ -1522,7 +1552,7 @@ CPU) waits on an address our landing writes wake, with a 2 ms cap, instead of sp
 so the title really waits on our pipeline every frame. 17.79 fps against 18.4 on the same build, the submitting
 thread 51.6 against 50.5 ms: the spinner took nothing the frame needed. Off; the title-threads lane is closed.
 
-### The allocator journal, cheaper (`[allocj2-1129]`, opus-researcher's, 116-119, 121)
+### The allocator journal, cheaper (`[allocj2-1129]`, opus-researcher's, 116-119, 121, 123): off
 
 Patch -6 stopped the guards asking Windows whether an open allocator block is a view (the watch's time 18-24 ms
 under `=1` in 110 against 8.2 in 116). With it, `=1` and `VICTORY_ALLOC_JOURNAL_KEEP=1` (116, a ceiling: KEEP=1
@@ -1531,6 +1561,37 @@ can leave a few late writes untold) took the submitting thread to 47.4 ms agains
 per-thread list leaf, port 2's stubs, a table copy) mark the 4 KiB parts they write, and -9 counts the check's own
 timing apart. In 121, with KEEP=1: first writes untold 0.00-0.06, but changed 64-byte pieces still 35-69 a frame
 untold (0.4-12.6 of them only the check's timing); KEEP=2 3.25 or less, KEEP=4 0. Not yet a candidate.
+
+Run 123-trust settles it: log 20261129-011936-trust, the 01:08 build (c423b63 with -10), the NVIDIA defaults and
+the run script's switches as in 122. `=1` with `VICTORY_AB=30,VICTORY_ALLOC_TRUST,VICTORY_ALLOC_KEEP_ONE` (new
+in -10, both `VICTORY_AB`'s only), 18 phases of 30 s:
+- **The switches:** the journal is trusted only in TRUST's phases, and the guards keep the allocator's blocks in the
+  others. KEEP is 1 in KEEP_ONE's phases, else 2.
+- **What stays on:** the hooks and marks run in every phase, so the run measures the trust alone, not `=1`
+  against the default.
+- **How much was told:** 7.3 MB a frame with KEEP=2 and 4.5 with KEEP=1, in the trusted phases.
+
+Fitted over phases 2-15, with draws a frame as the covariate and a trend. Phase 16 was disturbed, at the same
+8-minute spot as in 120 and 122:
+
+| | TRUST | KEEP=1 over KEEP=2 |
+|---|---|---|
+| frame, median (opus-worker's `ab-read.py`) | -0.4 to -1.7 ms, ±1.2-1.3 | -0.5 to +1.4, ±1.2-1.3 |
+| frame, median (opus-researcher's fit) | -1.05, ±1.6 | +0.0, ±1.7 |
+| the submitting thread's work | -0.3, ±2.1 | -0.2, ±2.2 |
+
+The thread's work runs about 3.7 ms under the mean frame in every phase. The run predates the phase-order fix of
+122: TRUST was the first switch (it alternates every phase), and KEEP_ONE the last, so the KEEP_ONE figure can be
+1-2 ms off [EST].
+
+- **The verdict:** 116's -3.1 ms of the thread came across runs and does not hold within one. The trust is worth 0
+  to -1.7 ms of frame, inside ±2, and KEEP=1 adds nothing over KEEP=2.
+- **What stops:** `=1` is off. The traps patch (-11, a check-only trap switch, to name the writers KEEP=1 misses)
+  was not applied.
+- **What stays in the tree, off:** the check (`=2`), the marks and the two `VICTORY_AB` switches.
+- **What it taught:** the trust takes the guards' faults off the title's threads (about 150 a frame in the heap,
+  110), but the frame waits on the submitting thread (`[causal-1129]`). Telling it fewer bytes (4.5 MB against the
+  guards' 9.4 [EST]) did not shorten it measurably either.
 
 ### Port 1 on the card (`[nsight-port1-1129]`, opus-innovator's, reading only)
 
@@ -1599,8 +1660,127 @@ VICTORY_DELAY_PRESENT_US` gave 18 phases of 30 s, all four combinations about fo
     phases resolved effects of about ±2 ms.
   - Judge every cut by the thread's total, not by one of its parts.
 - **Caveat:** the spin holds the submission lock. A cut to work done outside the lock may transmit less.
+- **Caveat on the phase order** (found in run 122, `[touchprio-1129]`): `VICTORY_AB` counted the combinations
+  upward in every round, so the last switch was on only in the second half of each round. The submit probe was
+  the first switch, which alternates every phase, so its +7.8 to +9.0 stands. The present probe was the last
+  switch, and a scene that lightens through a round would make it read 1-2 ms too small [EST]; "mostly slack"
+  stands. Rounds now alternate up and down (`ab.rs`, `combination`).
+- **Caveat on a build beside the run** (reported by opus-worker's wave64 helper): a shader build and translation of
+  about 5 minutes began one second before run 120. It ran beside the loading and room phases 2-9 [EST from its
+  length]; the lock that should have kept them apart was taken twice, and `run.ps1` now takes it atomically.
+  Fitted over phases 10-15 alone, after it (six phases, so the ± is rough): submit +8.2 to +8.3 ±0.9 ms of
+  9.2-9.6, about 85-90 %; present +2.9 to +3.0 ±0.9 of 10, about 30 %. The submitting thread is the wall either
+  way. The title's thread has some 7 ms of slack, not all 10.
 - **Not tried:** making the thread a wall no more by splitting its chain over more threads, rather than cutting
   its parts.
+
+### Three cuts to the wall in one run (`[touchprio-1129]`, opus-innovator's, 122)
+
+Run 122-touchprio: the 01:08 build of the shared tree, with opus-researcher's -10, the NVIDIA defaults and the run
+script's switches, the sunroom save, Series S profile. `VICTORY_AB=30` alternated three switches over 18 phases of
+30 s, two full rounds of the eight combinations:
+- `VICTORY_CARD_TOUCHED=1`, which can now join the alternation: while it is named, its bits are kept in every
+  phase, so a phase that takes the list after one that walked misses nothing;
+- `VICTORY_CHAIN_PRIORITY=1` (new): the wide threads above normal, the eight list threads below normal;
+- `VICTORY_JOIN_PARTS` (8 parts when on).
+
+All three acted:
+- the ranking logged `on=` at each change, covering 13 threads;
+- in JOIN's phases 13-18 of about 29 submissions a frame were prepared with the one before, and none in the other
+  phases.
+
+**The first fit misled.** Over all phases with a trend term it gave JOIN -7.2 ±2.7 ms and CHAIN -4.1. Two faults:
+- the alternation counted the combinations upward in every round, so JOIN, the last switch, was on only in each
+  round's second half, while the scene lightened through each round (round 1: 4,774 draws a frame down to 2,063;
+  about 3 ms a frame per 1,000 draws);
+- phases 16 and 17, both with JOIN off, were disturbed: the submitting thread worked 67 ms a frame in them,
+  against 40-54 everywhere else. Run 120's phases 16-17 were too, at the same point, about 8 minutes into the
+  room. What grows there is the refreshes: the lists' steps 33-39 ms against 20-23, the title's bytes under
+  flights' writes up to 8.4 ms against 2.2-3.9. The title writes more of its memory then, likely a scene event.
+  A/B runs in this room should end their measured window before about 7.5 minutes.
+
+Phases 2-15, with draws a frame as the scene's covariate:
+
+| switch | frame, median | the submitting thread's work |
+|---|---|---|
+| `VICTORY_JOIN_PARTS` | -1.6 to -1.9 ms, ±1.0 | -1.8 to -2.0 ms, ±1.2 |
+| `VICTORY_CARD_TOUCHED` | -0.9 to -1.3, ±0.9 | -1.5 to -1.9, ±1.1 |
+| `VICTORY_CHAIN_PRIORITY` | +0.3 to +0.9, ±1.0 | +0.1 to +0.7, ±1.2 |
+
+- **CHAIN_PRIORITY:** no gain. Off.
+- **JOIN_PARTS and CARD_TOUCHED:** about 1.5-2 ms each, about 1.5σ each. They are measured again in 124 on their
+  own, with the fixed order, before either goes on by default. The picture with JOIN needs a look too: a joined
+  part's refresh runs in front of the first part.
+- **Method, now fixed:**
+  - `ab.rs` alternates rounds up and down, so a steady drift falls out over two rounds;
+  - `tools-bc\ab-read.py` takes a last phase to use, fits with draws a frame as the covariate, and prints each
+    fit's largest residuals to spot a disturbed phase.
+
+### The three again, and what a pull by the card could take (`[joincl-1129]`, `[pull-1129]`, opus-innovator's reading of 124)
+
+Run 124-joincl: opus-worker's 01:50 build (the shared tree with ab-fold, closed-lists, pullcount and the wave64
+port, all its switches off), the NVIDIA defaults and the run script's switches, the sunroom save, Series S
+profile. `VICTORY_AB=20` alternated `VICTORY_JOIN_PARTS`, `VICTORY_CARD_TOUCHED` and `VICTORY_CLOSED_LISTS`
+over 25 phases, in the folded order.
+
+- **Phases left out:**
+  - 1-2 were loading (8 and 561 draws a frame); phase 1's 33.4 ms is what made JOIN look like -12 ms pooled;
+  - 23-24 were the heavy minutes again (p90 72 and 70 ms, mean 2-3 ms over the median), both with all three
+    on, with residuals of +6.2 and +5.6 ms. They pulled every switch toward 0 in the fit over all phases.
+- **Phases 3-22, draws a frame as the covariate** (resid sd 2.0 ms; the trend fit agrees within 0.4):
+
+  | switch | frame, mean | frame, median |
+  |---|---|---|
+  | `VICTORY_JOIN_PARTS` (8) | -2.3 ±0.9 ms | -2.3 ±0.9 |
+  | `VICTORY_CLOSED_LISTS` | -2.7 ±0.9 | -3.0 ±0.9 |
+  | `VICTORY_CARD_TOUCHED` | +0.2 ±0.9 | +0.5 ±0.9 |
+
+- **What follows:**
+  - JOIN is already on in every run through `play.ps1` (8 parts), and 124 confirms that's right;
+  - CLOSED_LISTS (opus-researcher's) became an NVIDIA default (opus-worker);
+  - CARD_TOUCHED is off for good: 122's -1 did not come back.
+  - The fit with pair interactions rests on only two phases with all three off (15 and 16), and is not
+    trusted.
+- **Where each gain comes from.** The same fit of the submitting thread's work a frame (the
+  `VICTORY_ASYNC_SUBMIT` line's "that thread worked", resid sd 1.7, about ±0.8):
+  - JOIN: -2.4 ms of work for -2.3 of frame, so its gain is that thread's work, as the causal probes predict;
+  - CLOSED_LISTS: -0.3 of work for -2.7 of frame, so its gain is in what the chain waits for, not in that
+    thread's work;
+  - CARD_TOUCHED: -0.1 of work. It does cut its own stage (opus-researcher's reading of the same phases, raw
+    means): "for copies in the card's memory" 8.1 ms a frame on against 10.8 off, in all 20 phases. But four
+    later stages grow by about as much: the lists' steps +1.2, the title's bytes under flights' writes +0.4,
+    asking the write watch +0.3, planning steps done on the card +0.3. The refresh counts were about 15 %
+    higher in its phases with like draws, so either those phases had more to refresh, or the cost moved and
+    was not removed (a guess: the full walk warmed each copy's lines for the later stages). Not followed up.
+
+  So "that thread worked" is not the whole wall: its waits are on the chain too.
+
+**The 174 MB heap's refreshes, counted** (pullcount, diagnostics only). Per frame, in a block from the middle of
+124, for copies of 64 MiB and more (the heap, 0x62c0000+0xae00000, is nearly all of it):
+- 21.3 refreshes found 96.7 runs of written 64 KiB pages, 12.1 MB; the longest run was 17 pages;
+- 2.9 of the runs held 4 KiB pages that shaders' results had been put back into (0.31 MB);
+- the same 12.1 MB went up today as 562 pieces, and the heap's refreshes took 4.95 ms a frame ("copied from").
+
+So a pull by the card (copy engine commands reading the written runs straight from title memory opened in
+place, as port 1 opens it, into the card's copy) would make about 98 copies a frame against 562, with no read of
+title memory by the CPU and no second copy in `send::take`. It would go where today's copies go, in
+`card_before`'s list on the drawing queue, so it adds no fence.
+
+**Two hazards, found in the code before any of it was written:**
+1. **Our own copies.** The title's buffer copies are done by us on the CPU when a submission is prepared
+   (`run_deferred`, `Step::Copy`; placed copies), into title memory. With the relay, later submissions are
+   prepared, and their copies done, before an earlier one runs on the card. A pull reads title memory when the
+   card runs, so an earlier submission's draws would read a later copy's value. That is what
+   `VICTORY_SEND_OWN` exists to stop (`host/send.rs`). The title's own CPU writes are safe, as on the console:
+   the relay writes the title's fences only after landing.
+2. **The compare under shader writes.** `merge_under_writes` finds the title's bytes under declared shader
+   writes by comparing title memory with the copy's CPU side. A pull leaves the CPU side as it was, so a pulled
+   page later declared written would be compared with old bytes, and stale title bytes would go over shader
+   output. `resend` (`memory.rs`) sends the CPU side as it is, and needs the same care.
+
+A pull is therefore safe only on pages that our copies never wrote and shaders were never declared to write,
+and that hold nothing landed. pullcount2 (in the next build) measures that share. a pull switch (not yet written) is written
+only if the share is large.
 
 ### Also tried today, no gain
 

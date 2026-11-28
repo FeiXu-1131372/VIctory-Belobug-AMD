@@ -254,6 +254,71 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Host lists that have run, reset and closed again where their flights
+/// are settled ([`closed_lists`]): what [`detach`] and [`detach_parts`] put
+/// in a title's list in place of the host list they take, closed as the
+/// title's next call on it (a reset) wants. Without them the thread that
+/// submits closes each new one itself: with `VICTORY_ASYNC_SUBMIT`, our
+/// submitting thread, which the frame waits on (`[causal-1129]`), about 236
+/// a frame of about 11 us each (run 84's timeline).
+#[cfg(windows)]
+static CLOSED: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// The most kept closed (about a frame and a half of the title's lists) and
+/// the upload memory they may keep, beside [`IDLE_MOST`].
+#[cfg(windows)]
+const CLOSED_MOST: (usize, u64) = (384, 128 << 20);
+
+/// Since the last line: new host lists put in title's lists closed where
+/// they were taken, and taken closed from [`CLOSED`].
+#[cfg(windows)]
+static CLOSES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Those counts, taken (for the submitting thread's line).
+#[cfg(windows)]
+pub(crate) fn closes() -> [u64; 2] {
+    CLOSES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether host lists that have run are closed again where their flights
+/// are settled, for [`detach`] ([`CLOSED`]; `VICTORY_CLOSED_LISTS=1`, an
+/// NVIDIA default after run 124: about 3 ms a frame off the submitting
+/// thread's chain; off elsewhere until measured).
+#[cfg(windows)]
+fn closed_lists() -> bool {
+    // Diagnostics: on and off while the title runs (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CLOSED_LISTS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read once, here.
+    *ON.get_or_init(|| crate::switch::or_nvidia("VICTORY_CLOSED_LISTS").is_some_and(|v| v.trim() == "1"))
+}
+
+/// A host list for a title's list just submitted, closed: one kept closed
+/// ([`CLOSED`]) if there is one (also with the switch off, until none is
+/// left), else [`fresh_list`]'s, closed here.
+#[cfg(windows)]
+fn fresh_closed() -> Option<crate::host::HostList> {
+    let kept = {
+        let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = closed.0.pop();
+        if let Some(Idle(_, bytes)) = &taken {
+            closed.1 -= bytes;
+        }
+        taken
+    };
+    if let Some(Idle(list, _)) = kept {
+        CLOSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(list);
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    CLOSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(fresh)
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -293,13 +358,28 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        let closing = closed_lists() && CLOSED.lock().unwrap_or_else(|e| e.into_inner()).0.len() < CLOSED_MOST.0;
+        if !closing && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        if closing {
+            // Closed here, not by the thread that submits ([`fresh_closed`]).
+            // (Not under the lock: that thread takes from it meanwhile.)
+            host.close();
+            let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+            if closed.1 + bytes <= CLOSED_MOST.1 {
+                closed.0.push(Idle(host, bytes));
+                closed.1 += bytes;
+            }
+            continue;
+        }
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
@@ -417,12 +497,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // Closed, as the title's next call on its list (a reset) wants it.
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -489,12 +567,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // Closed, as the title's next call on its list (a reset) wants it.
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.

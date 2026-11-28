@@ -331,6 +331,101 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Diagnostics: the size from which a copy's refreshes are counted in
+/// [`BIG_REFRESHES`] (port 1's constants heap, 174 MB, is the one such).
+#[cfg(feature = "diagnostics")]
+const BIG_COPY: usize = 64 << 20;
+
+/// Diagnostics, for a pull of written pages by the card instead of the CPU's
+/// compare and copies (opus-innovator's study, `[pull-1129]`): refreshes of
+/// copies of [`BIG_COPY`] or more; runs of written 64 KiB pages they found;
+/// those pages; the longest run in pages (most); runs holding 4 KiB pages
+/// that shaders' results were put back into (landings: a pull must not take
+/// those from title memory); those 4 KiB pages; the stretches of the runs
+/// between landed pages (the copies a pull would make); the most runs in one
+/// refresh (most); refreshes whose range was taken whole before
+/// (`Shadow::ranged`); 64 KiB pages of the runs that copies of ours ever
+/// wrote ([`MARKS`] 0); runs with no such page and no landed one, and their
+/// pages; 64 KiB pages of the runs that shaders were ever declared to write
+/// ([`MARKS`] 1); runs with none of the three, and their pages (what a pull
+/// could take). Taken by [`big_refresh_line`].
+#[cfg(feature = "diagnostics")]
+static BIG_REFRESHES: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+/// Diagnostics, `[pull-1129]`: per copy of [`BIG_COPY`] or more (by its
+/// start), 64 KiB pages of it, a bit each.
+///
+/// 0: those that copies of ours ever wrote in title memory when a
+/// submission was prepared: the title's buffer copies done on the CPU
+/// ([`send_copied`], with `VICTORY_SEND_OWN`) and those placed in the lists
+/// ([`Shadow::placed_copy`]). A pull by the card would read such a page when
+/// the card runs the submission, after later submissions' copies may have
+/// put other values there: those pages must go as they do today.
+///
+/// 1: those that shaders were ever declared to write ([`Shadow::writing`]).
+/// The title's bytes under such writes are found by comparing title memory
+/// with the CPU's side ([`Shadow::merge_under_writes`]), which a pull leaves
+/// as it was: those pages must go as today too, or be taken again whole
+/// before they are written.
+#[cfg(feature = "diagnostics")]
+static MARKS: [Mutex<Vec<(u64, Vec<u64>)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// Notes title addresses `[from, to)` of `shadow` in [`MARKS`]`[kind]`.
+#[cfg(feature = "diagnostics")]
+fn note_mark(kind: usize, shadow: &Shadow, from: usize, to: usize) {
+    if (shadow.len as usize) < BIG_COPY || from >= to {
+        return;
+    }
+    let base = shadow.start as usize / PAGE;
+    let blocks = ((shadow.start + shadow.len) as usize).div_ceil(PAGE) - base;
+    let mut ours = MARKS[kind].lock().unwrap_or_else(|e| e.into_inner());
+    let at = match ours.iter().position(|o| o.0 == shadow.start) {
+        Some(at) => at,
+        None => {
+            ours.push((shadow.start, vec![0; blocks.div_ceil(64)]));
+            ours.len() - 1
+        }
+    };
+    let bits = &mut ours[at].1;
+    for block in from / PAGE - base..((to - 1) / PAGE - base + 1).min(blocks) {
+        bits[block / 64] |= 1 << (block % 64);
+    }
+}
+
+/// Says [`BIG_REFRESHES`] per frame, and starts them again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn big_refresh_line(frames: f64) {
+    let s = BIG_REFRESHES.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if s[0] == 0 {
+        return;
+    }
+    let ever = |kind: usize| -> f64 {
+        let n: u32 = MARKS[kind].lock().unwrap_or_else(|e| e.into_inner()).iter().flat_map(|o| o.1.iter()).map(|w| w.count_ones()).sum();
+        f64::from(n) * PAGE as f64 / 1e6
+    };
+    let f = |i: usize| s[i] as f64 / frames;
+    tracing::info!(
+        "refreshes of copies of 64 MiB and more, per frame: {:.1}, finding {:.1} runs of written 64 KiB pages ({:.1} MB),          the longest {} pages, at most {} runs in one; {:.1} runs hold 4 KiB pages shaders' results were put back into          ({:.2} MB of them); cut around those, {:.1} copies (a pull by the card, [pull-1129]); {:.1} of the          refreshes had their range taken whole before; {:.1} MB of the runs in 64 KiB pages copies of ours          ever wrote ({:.0} MB such pages in all); {:.1} runs ({:.1} MB) with no such page and nothing landed;          {:.1} MB of the runs in pages shaders were ever declared to write ({:.0} MB such pages in all);          {:.1} runs ({:.1} MB) with none of the three",
+        f(0),
+        f(1),
+        f(2) * PAGE as f64 / 1e6,
+        s[3],
+        s[7],
+        f(4),
+        f(5) * KERNEL_PAGE as f64 / 1e6,
+        f(6),
+        f(8),
+        f(9) * PAGE as f64 / 1e6,
+        ever(0),
+        f(10),
+        f(11) * PAGE as f64 / 1e6,
+        f(12) * PAGE as f64 / 1e6,
+        ever(1),
+        f(13),
+        f(14) * PAGE as f64 / 1e6
+    );
+}
+
 /// `VICTORY_CARD_TOUCHED=1`: [`card_dirty`] takes only the copies in the
 /// card's memory that were touched since it last asked, from a list that
 /// [`Shadow::card_changed_runs`] adds a copy to when its `touched` goes from
@@ -341,9 +436,41 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// its flag, one cache line apiece), to find the few dozen that changed.
 /// Unset or anything else: the walk, as before. Off by default until
 /// measured; shared code, not tried on AMD.
+///
+/// It can join the in-run alternation (`VICTORY_AB=30,VICTORY_CARD_TOUCHED`,
+/// `crate::ab`): run 120 found that 83-95 % of what the submitting thread
+/// does reaches the frame, so the 2.9 ms this took off the thread in runs
+/// 94/95 is worth measuring inside one run. Then this says, call by call,
+/// whether the list is taken, and [`card_touched_kept`] keeps the slots,
+/// places and bits in every phase: a copy whose flag is up has its bit up
+/// whichever way the last asking went, so a phase that takes the list after
+/// one that walked misses nothing.
 fn card_touched_list() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_TOUCHED") {
+        return on;
+    }
+    card_touched_set()
+}
+
+/// `VICTORY_CARD_TOUCHED=1` as set.
+fn card_touched_set() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
+}
+
+/// Whether slots, places ([`TOUCHED_SLAB`]) and bits ([`TOUCHED_BITS`]) are
+/// kept: with [`card_touched_set`], or in every phase when the in-run
+/// alternation names the switch ([`card_touched_list`]).
+fn card_touched_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        let named = crate::ab::bit("VICTORY_CARD_TOUCHED").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let named = false;
+        card_touched_set() || named
+    })
 }
 
 /// Card sides that can have a slot at once ([`card_slot`]): 4,358 were
@@ -375,9 +502,9 @@ static SLOTS_NEXT: AtomicU32 = AtomicU32::new(0);
 static SLOTS_FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// A slot for a new card side: one given back, else the next; none without
-/// [`card_touched_list`], so the walk's path stays as it was.
+/// [`card_touched_kept`], so the walk's path stays as it was.
 fn card_slot() -> u32 {
-    if !card_touched_list() && !cfg!(test) {
+    if !card_touched_kept() && !cfg!(test) {
         return NO_SLOT;
     }
     if let Some(slot) = SLOTS_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
@@ -408,10 +535,10 @@ fn touched_bit(slot: u32) {
 }
 
 /// A copy in the card's memory joins [`CARDED`]; with
-/// [`card_touched_list`] it also takes its place in [`TOUCHED_SLAB`].
+/// [`card_touched_kept`] it also takes its place in [`TOUCHED_SLAB`].
 fn card_listed(shadow: &Arc<Shadow>) {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
-    if card_touched_list() {
+    if card_touched_kept() {
         card_knows(shadow);
     }
 }
@@ -437,7 +564,7 @@ fn card_knows(shadow: &Arc<Shadow>) {
 }
 
 /// Something was put into the card side's `dirty` (its lock held): the flag
-/// up, and with `listed` ([`card_touched_list`]) its bit if the flag was
+/// up, and with `listed` ([`card_touched_kept`]) its bit if the flag was
 /// down. The flag is read first, as a copy is mostly touched again before
 /// it is taken; under the copy's lock that read sees a take's swap.
 fn card_touch(card: &Card, listed: bool) {
@@ -939,8 +1066,11 @@ fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
 
 #[cfg(test)]
 mod touched_tests {
-    use super::{Shadow, card_dirty_listed, card_knows, card_touch};
+    use super::{Shadow, card_dirty_listed, card_knows, card_taken, card_touch};
     use std::sync::Arc;
+
+    /// The bits are the process's: one test's asking takes another's.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// `VICTORY_CARD_TOUCHED`: what is taken is what the walk takes, the
     /// copies touched since the last asking with their offsets joined, each
@@ -948,6 +1078,7 @@ mod touched_tests {
     /// knew itself is taken too, even when an asking took its bit before.
     #[test]
     fn only_touched_copies_are_taken() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut sides = [vec![0u8; 1 << 16], vec![0u8; 1 << 16], vec![0u8; 1 << 16]];
         let a = Shadow::unbacked(0x7000_0000, sides[0].as_mut_ptr(), 1 << 16, true);
         let b = Shadow::unbacked(0x7100_0000, sides[1].as_mut_ptr(), 1 << 16, true);
@@ -983,6 +1114,46 @@ mod touched_tests {
         card_knows(&c);
         assert_eq!(ours(card_dirty_listed(5)), vec![(c.id, vec![(32, 48)])]);
         assert_eq!(ours(card_dirty_listed(6)), vec![]);
+    }
+
+    /// In the in-run alternation (`card_touched_kept`): bits kept while the
+    /// walk takes the copies. A phase that takes the list after one that
+    /// walked finds every copy touched since, and a bit the walk left up
+    /// takes nothing twice.
+    #[test]
+    fn the_list_after_the_walk_misses_nothing() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sides = [vec![0u8; 1 << 16], vec![0u8; 1 << 16]];
+        let a = Shadow::unbacked(0x7300_0000, sides[0].as_mut_ptr(), 1 << 16, true);
+        let b = Shadow::unbacked(0x7400_0000, sides[1].as_mut_ptr(), 1 << 16, true);
+        card_knows(&a);
+        card_knows(&b);
+        let touch = |shadow: &Shadow, ranges: &[(usize, usize)]| {
+            let card = shadow.card.as_ref().unwrap();
+            let mut dirty = card.dirty.lock().unwrap();
+            dirty.extend_from_slice(ranges);
+            card_touch(card, true);
+        };
+        let ours = |out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>| -> Vec<(u64, Vec<(usize, usize)>)> {
+            out.into_iter()
+                .filter(|(s, _)| Arc::ptr_eq(s, &a) || Arc::ptr_eq(s, &b))
+                .map(|(s, r)| (s.id, r))
+                .collect()
+        };
+        // A walking phase: both touched, the walk takes both (their bits stay up).
+        touch(&a, &[(0, 8)]);
+        touch(&b, &[(16, 24)]);
+        assert_eq!(card_taken(&a, 1, 0), vec![(0, 8)]);
+        assert_eq!(card_taken(&b, 1, 0), vec![(16, 24)]);
+        // Still walking: a touched again; then a phase that takes the list.
+        touch(&a, &[(40, 48)]);
+        assert_eq!(ours(card_dirty_listed(2)), vec![(a.id, vec![(40, 48)])]);
+        assert_eq!(ours(card_dirty_listed(3)), vec![]);
+        // And back: the walk finds what the list left, nothing taken twice.
+        touch(&b, &[(64, 72)]);
+        assert_eq!(card_taken(&a, 4, 0), vec![]);
+        assert_eq!(card_taken(&b, 4, 0), vec![(64, 72)]);
+        assert_eq!(ours(card_dirty_listed(5)), vec![]);
     }
 }
 
@@ -1070,6 +1241,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
+        #[cfg(feature = "diagnostics")]
+        note_mark(0, &shadow, from, to);
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
@@ -1845,6 +2018,8 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                // `VICTORY_CHAIN_PRIORITY`: the submitting thread waits on these.
+                crate::cores::rank("victory-wide", false);
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -3656,6 +3831,11 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            #[cfg(feature = "diagnostics")]
+            {
+                let (from, to) = self.inside(address, len);
+                note_mark(1, self, self.start as usize + from, self.start as usize + to);
+            }
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -4538,7 +4718,14 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // The parts of a refresh, for the timeline (`VICTORY_TIMELINE`):
+            // run 84's big copies spent 2.9 ms a frame on one thread before
+            // their bytes were spread over threads, and its spans did not say
+            // where.
+            let asking = crate::timeline::span("a copy's refresh: written pages asked");
+            let answer = crate::watch::writes(from, to, true);
+            asking.end();
+            if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -4625,6 +4812,7 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let walking = crate::timeline::span("a copy's refresh: its pages walked");
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4675,7 +4863,15 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        #[cfg(feature = "diagnostics")]
+        if self.len as usize >= BIG_COPY {
+            self.note_big_refresh(&runs, ranged != 0);
+        }
+        walking.end();
+        let parting = crate::timeline::span("a copy's refresh: written parts of pages");
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        parting.end();
+        let _taking = crate::timeline::span("a copy's refresh: bytes taken");
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4686,6 +4882,68 @@ impl Shadow {
             }
         }
         bytes
+    }
+
+    /// Diagnostics ([`BIG_REFRESHES`]): what one refresh of a copy of
+    /// [`BIG_COPY`] or more found written, `runs` (title addresses), before
+    /// anything is taken; `covered`: its range was taken whole before and is
+    /// as it was since (`Shadow::ranged`), so only pages written after that
+    /// could need a copy (opus-researcher's reply 17: a walk of those alone).
+    #[cfg(feature = "diagnostics")]
+    fn note_big_refresh(&self, runs: &[(usize, usize, bool)], covered: bool) {
+        let s = &BIG_REFRESHES;
+        s[0].fetch_add(1, Ordering::Relaxed);
+        if covered {
+            s[8].fetch_add(1, Ordering::Relaxed);
+        }
+        s[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        s[7].fetch_max(runs.len() as u64, Ordering::Relaxed);
+        let first = self.start as usize / KERNEL_PAGE;
+        let landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let landed = |at: usize| {
+            let bit = at / KERNEL_PAGE - first;
+            landings.get(bit / 64).is_some_and(|w| w >> (bit % 64) & 1 != 0)
+        };
+        let (ours, declared) = (MARKS[0].lock().unwrap_or_else(|e| e.into_inner()), MARKS[1].lock().unwrap_or_else(|e| e.into_inner()));
+        let (ours, declared) = (ours.iter().find(|o| o.0 == self.start).map(|o| &o.1), declared.iter().find(|o| o.0 == self.start).map(|o| &o.1));
+        let base = self.start as usize / PAGE;
+        let marked = |bits: Option<&Vec<u64>>, block: usize| bits.is_some_and(|b| b.get((block - base) / 64).is_some_and(|w| w >> ((block - base) % 64) & 1 != 0));
+        let our = |block: usize| marked(ours, block);
+        for &(from, to, _) in runs {
+            let pages = (to - from).div_ceil(PAGE) as u64;
+            s[2].fetch_add(pages, Ordering::Relaxed);
+            s[3].fetch_max(pages, Ordering::Relaxed);
+            let mine = (from / PAGE..to.div_ceil(PAGE)).filter(|&b| our(b)).count() as u64;
+            s[9].fetch_add(mine, Ordering::Relaxed);
+            let shaders = (from / PAGE..to.div_ceil(PAGE)).filter(|&b| marked(declared, b)).count() as u64;
+            s[12].fetch_add(shaders, Ordering::Relaxed);
+            // Its 4 KiB pages: landed ones, and the stretches between them.
+            let (mut hit, mut pieces, mut inside) = (0u64, 0u64, false);
+            let mut at = from / KERNEL_PAGE * KERNEL_PAGE;
+            while at < to {
+                if landed(at) {
+                    hit += 1;
+                    inside = false;
+                } else if !inside {
+                    pieces += 1;
+                    inside = true;
+                }
+                at += KERNEL_PAGE;
+            }
+            if hit > 0 {
+                s[4].fetch_add(1, Ordering::Relaxed);
+                s[5].fetch_add(hit, Ordering::Relaxed);
+            }
+            s[6].fetch_add(pieces, Ordering::Relaxed);
+            if hit == 0 && mine == 0 {
+                s[10].fetch_add(1, Ordering::Relaxed);
+                s[11].fetch_add(pages, Ordering::Relaxed);
+                if shaders == 0 {
+                    s[13].fetch_add(1, Ordering::Relaxed);
+                    s[14].fetch_add(pages, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -4913,7 +5171,7 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card_touch(card, card_touched_list());
+        card_touch(card, card_touched_kept());
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4932,6 +5190,8 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        note_mark(0, self, self.start as usize + from, self.start as usize + to);
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
