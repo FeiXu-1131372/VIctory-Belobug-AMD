@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use super::record::{cycles, kernel, on, standing, stood_at, ticks, waited, woken};
 
 type Handle = *mut c_void;
 
@@ -69,11 +69,12 @@ fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
 fn measured<T>(name: &'static str, bytes: usize, call: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
     let t0 = ticks();
+    let from = cycles();
     let result = call();
     // SAFETY: plain queries of this thread's own.
     unsafe {
         let error = GetLastError();
-        kernel(name, bytes as u64, t0);
+        kernel(name, bytes as u64, t0, from);
         SetLastError(error);
     }
     result

@@ -1552,7 +1552,25 @@ the card idle behind us -4.5. 136, held on for the whole run: 19.18 fps against 
 129's. It names a size, so it is a tool, not a default. The default candidate is opus-innovator's and opus-researcher's
 "lazy landing": the copy's CPU side takes the fetch, title memory is left alone behind guard pages, and a page is
 brought current at its first touch (kernel reads and writes hooked); a copy goes back to the eager path at the
-title's first touch. Being written, behind a switch.
+title's first touch.
+
+Its ceiling on today's build (`[nobackceil-1129]`, 155, `VICTORY_NO_BACK_LEN=21045760` held on 145's scene, against 153; opus-researcher's
+reading, 60-600 s): the scenes match (draws 4,455 against 4,466 a frame, refreshes 7,370 against 7,369). The frame is 44.21 against
+46.56 ms, -2.35, steady through the run, and the submitting thread's work -2.23 of it:
+- refreshes -1.78 at equal counts, the asking -0.57, sending -0.24, the lists' other steps -0.58;
+- title bytes under flights' writes +1.43, not understood;
+- the landing's merge wall 6.54 to 3.73 ms (22.1 to 9.0 on all threads), the relay's landing 15.68 to 12.73.
+
+Lazy landing keeps the fetch, so it can take the refreshes' and the asking's share, not the fetch's: [EST] 1.5-2.0 ms
+a frame for this copy. A simpler form was drafted (not compiled):
+- the copy's title pages are made no-access and its landings go to our side only;
+- at any first access the whole copy goes back to eager for good, catching up under one lock while other faulting
+  threads wait;
+- kernel reads of the range are handed back first through a hook in the file and socket wrappers.
+
+The 21 MB copy is about 68 % of the pages landed with a new byte (155 against 156), so covering every copy adds about
+1 ms more [EST]: 2-3 ms in all, as the landing runs beside the submitting thread. Under the user's 10 ms bar for
+research, so the draft is parked.
 
 ### What holds the frame (`[told-1129]`, `[tl2-1129]`, 130, 132, 133)
 
@@ -1682,6 +1700,70 @@ time critical. So it is most likely blocking inside system or driver calls the t
 Kept as a tool:
 - it should keep an in-run A/B from falling into the slow state [EST, not tried];
 - it is the first thing to try if a scene's title threads crowd the fast cores.
+
+### Two stages on two threads: the work grows on a processor (`[split-1129]`, opus-innovator's, 160, 163)
+
+The idea: the submitting thread prepares submission N+1 while a second thread sends N, so the frame becomes the
+longer stage, not the sum. The pair: 145's set-up, the plain default, both with `VICTORY_TIMELINE_CYCLES=1`,
+`VICTORY_TIMELINE_SAMPLE` (our submitting, aside, late-wait and heap-sync threads) and timelines at 200 s and 300 s.
+- **160** is the default, on build 06:52: eb4a445 with the two timeline diagnostics.
+- **163** adds `VICTORY_SEND_BESIDE=1`, on build 07:07: the same, plus a diagnostic left unset.
+
+**The stages (160, ms a frame, 13 submissions a frame).** Stage A, the title-memory side:
+- refreshes ahead of writes 11.8;
+- the lists' steps 8.6;
+- asking the write watch 3.6;
+- the steps given to the card 2.5;
+- the title's bytes under flights' writes 2.2.
+
+That makes about 29 ms. Stage B, the card side, is about 12.7 ms: the copies in the card's memory 10.1, the
+sending 2.0, the lists reset 0.6.
+
+**The split's bound.** Stage A can't overlap the next submission's stage A: there is one write-watch journal, and
+the CPU-side copies are in the card's order. Moving more than `VICTORY_SEND_BESIDE` moves (the list for the copies
+in the card's memory, the compare, the send) would need a fence: no write to a card-resident copy's CPU side for
+N+1 until N's take is done. That leaves about 4 ms of N+1 to hide behind. So the whole split was worth about
+7.5-8.5 ms at best [EST].
+
+**What 163 gave.** The frame was 58.8-67.3 ms against 43.6-43.8 ms in the timelines. opus-worker's figures since
+'blocks' were 64.0 ms against 51.6, and the late window was +13 ms. The card idled behind us 32.0 ms a frame
+against 25.8.
+
+The submitting thread's stages grew by 12.9 ms a frame at 300 s and 19.1 at 200 s. The sending they gave up was
+2.0 ms. Split by what the time was:
+
+| part of the growth (ms a frame) | at 300 s | at 200 s |
+|---|---|---|
+| on a processor | +8.2 | +10.4 |
+| neither on one nor in a wrapped wait | +4.3 | +6.3 |
+| in wrapped waits | +0.5 | +2.4 |
+
+Two causes:
+- **New work the split makes (+6.4-6.7 ms).** A flight goes in the line before it is sent, so more refreshes find
+  their ranges under a flight's declared writes. "The title's bytes under flights' writes" went from 2.2 to 8.6 ms:
+  landings spread over threads, the guards' blocks. More refreshes also fell to the lists' steps (+3.7-5.3, nearly
+  all on a processor).
+- **The same work, slower beside one more busy thread on the six fast cores.** The asking did the same 13 calls a
+  frame and took +1.1-1.6 ms on a processor. victory-send itself was 4.85 of its 10.8 ms a frame off a processor.
+
+So the growth is mostly work on a processor, not a kernel lock shared between threads.
+
+**What it means.** Moving the submitting thread's work onto more threads buys nothing on this PC:
+- the fast cores are already shared with the title's twelve threads at highest, the wide pool, the list threads,
+  aside and the relay;
+- each split adds ordering work.
+
+Only less work can shorten the thread. The two levers of that size are the refreshes (78 % of them copy nothing)
+and the copies in the card's memory. A card-side pull of the written pages [EST 6-8 ms] works only for private
+memory: the title's page pool is a reserved section, which can't be opened in place.
+
+**Ruled out on the way, from data already in hand:**
+- **Joining submissions:** 142 against 143 had 9.0 against 16.9 host submissions a frame and the same thread
+  time, so the cost follows the content.
+- **A user-mode lock behind the 7.6-7.9 ms a frame off a processor:** 160's samples of the submitting thread
+  outside wrapped waits sit in our own code (copies of title memory, texture digests, the walk over every copy in
+  the card's memory) and in GetWriteWatch, which is 74 % of the asking's samples.
+- **Page faults:** 1,000-8,000 a second in the title process during 162, about 1-2 % of a core [EST].
 
 ### Release against diag (`[release-1129]`, 139, 140)
 
@@ -2069,6 +2151,11 @@ R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked un
 - `VICTORY_MEMORY_FAULT_PAGES=16384` with the builder `[bvh3-1128]`: 700 MB more held, slower frames, the same blocks; most faults are addresses that lead nowhere.
 - A pull of the 174 MB heap's written pages by the card `[pull-1129]`: never written. Shaders are declared to write every page of the heap, so the CPU side's bytes are needed everywhere; the form with the reference on the card races the relay's landings.
 - `VICTORY_CARD_TOUCHED=1` `[joincl-1129]`: its own stage -2.7 ms, later stages +2.2, the frame +0.2 ±0.9.
+- `VICTORY_CARD_TOUCHED=1` held (156, 145's scene, build 05:48, against 153; opus-researcher's reading): the frame +1.0 ms
+  (47.57 against 46.56; draws and refreshes within 0.3 %), the submitting thread +0.7. Card copies -2.2, but the
+  refreshes +1.0 at equal counts (each 7 % dearer) and the asking +0.4: the fourth run where the walk's cut comes back in
+  the refreshes and the asking. The landing, which the switch does not touch, was 5-7 % slower too, so part of it is
+  run noise. Off for good (122, 124, 156).
 - `VICTORY_PRELUDE_AHEAD=1` (opus-innovator's, 138, `VICTORY_AB=20` with `VICTORY_GUARDS_POLL_US`, phases 3-22, draws
   fit): a list's prelude is reset when the list is, not on the submitting thread. That thread's work -0.76 ±1.35 ms,
   the frame account's "lists reset" +0.64 ±0.31 (the resets did move), the frame -0.04 ±1.47. It was sized at 2.3 ms
@@ -2078,6 +2165,9 @@ R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked un
   critical, above the title's twelve threads at highest. The planning's waits for a processor are gone, and the frame
   stays the same (47.7 against 47.0 ms, worked 45.33 against 45.30). Kept, off, for scenes where the title crowds the
   fast cores.
+- `VICTORY_SEND_BESIDE=1` on today's defaults `[split-1129]` (163 against 160, 145's set-up): the frame +13 ms, the
+  card idle +6. The submitting thread's other stages grew +8-10 ms on a processor, more than the 2 ms of sending it
+  gave up. A wider two-stage split of that thread is sized at 7.5-8.5 ms at best and was not built.
 
 ## What is next
 

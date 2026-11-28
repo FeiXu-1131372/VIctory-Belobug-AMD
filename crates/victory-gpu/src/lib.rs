@@ -74,6 +74,8 @@ mod land;
 pub mod list;
 pub mod object;
 pub mod pipeline;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod peek;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]

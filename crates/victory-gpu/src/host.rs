@@ -2506,6 +2506,10 @@ struct Deferred {
     /// (`VICTORY_BVH_SIZES_FENCE=1`): landed early on the submitting thread
     /// once the flight's GPU fence completes.
     size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Diagnostics: buffer words copied into read-back buffers of ours
+    /// ([`crate::peek`]), logged once the list has run.
+    #[cfg(feature = "diagnostics")]
+    peeks: Vec<(ID3D12Resource, crate::peek::Peek)>,
 }
 
 impl Deferred {
@@ -4282,6 +4286,10 @@ fn read_backs(list: &HostList) {
                 buffer.Unmap(0, None);
             }
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    for (buffer, peek) in &list.deferred().peeks {
+        crate::peek::landed(buffer, peek);
     }
 }
 
@@ -7786,6 +7794,23 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Diagnostics ([`crate::peek`]): `bytes` of `buffer` from `offset` as the
+    /// card has them at this point of the list, logged as `peek` once the
+    /// list has run.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn peek(&self, buffer: &ID3D12Resource, offset: u64, bytes: u64, peek: crate::peek::Peek) {
+        let Some(host) = host() else { return };
+        let Some(back) = crate::peek::readback(&host.device, bytes) else { return };
+        // SAFETY: an open list; live buffers (the list keeps the read-back
+        // one until it is reset), a range inside each.
+        unsafe {
+            place::wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&back, 0, buffer, offset, bytes);
+            place::wait_for_all(host, &self.list);
+        }
+        self.deferred().peeks.push((back, peek));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

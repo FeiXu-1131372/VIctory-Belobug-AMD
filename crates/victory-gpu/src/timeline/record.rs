@@ -51,6 +51,9 @@ pub(super) struct Event {
     pub(super) stack: u32,
     pub(super) cpu: u16,
     pub(super) kind: Kind,
+    /// The thread's processor cycles in it, as the time-stamp counter counts
+    /// them ([`cycles`]); 0: not counted.
+    pub(super) ran: u64,
 }
 
 struct Slot {
@@ -112,11 +115,51 @@ pub(super) fn thread() -> u32 {
 
 /// Records an event of this thread.
 pub(super) fn put(kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64, stack: u32) {
-    put_of(thread(), kind, name, t, a, b, stack);
+    put_of(thread(), kind, name, t, a, b, stack, 0);
+}
+
+/// Records an event of this thread that ran `ran` cycles ([`cycles`]).
+fn put_ran(kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64, ran: u64) {
+    put_of(thread(), kind, name, t, a, b, 0, ran);
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// `VICTORY_TIMELINE_CYCLES=1` (diagnostics, off): spans of ours and the
+/// kernel calls also keep the thread's processor cycles in them, and the
+/// summary says where each thread was neither on a processor nor in a wait
+/// that is wrapped. Two more system calls a span while the timeline records.
+/// Why: runs 152/153 (the submitting thread at time critical against above
+/// normal, held) left about 4 ms a frame of its spans neither running nor
+/// waiting in 151's timeline unexplained, and not a wait for a processor.
+pub(super) fn cycles_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_CYCLES").is_some_and(|v| v == "1"))
+}
+
+/// This thread's processor cycles so far (at least 1) if [`cycles_on`], else 0.
+#[inline]
+pub(super) fn cycles() -> u64 {
+    if !cycles_on() {
+        return 0;
+    }
+    let mut n = 0;
+    // SAFETY: this thread's own pseudo handle and a counter of ours.
+    unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut n) };
+    n.max(1)
+}
+
+/// The cycles since `from` ([`cycles`]; 0: not counted), at least 1.
+fn ran_since(from: u64) -> u64 {
+    if from == 0 { 0 } else { cycles().saturating_sub(from).max(1) }
 }
 
 /// Records an event of `thread`.
-fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32) {
+#[allow(clippy::too_many_arguments)]
+fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32, ran: u64) {
     let slots = SLOTS.load(Ordering::Acquire);
     if slots.is_null() {
         return;
@@ -127,7 +170,7 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     }
     // SAFETY: a plain query.
     let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as u16;
-    let event = Event { t0, t1, a, b, name, thread, stack, cpu, kind };
+    let event = Event { t0, t1, a, b, name, thread, stack, cpu, kind, ran };
     // SAFETY: within the buffer, and this place was given to this call alone.
     unsafe {
         let slot = &*slots.add(at);
@@ -171,14 +214,18 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    /// The thread's cycles then ([`cycles`]; 0: not counted).
+    cycles: u64,
 }
 
 /// A span named `name`.
 #[inline(always)]
 pub fn span(name: &'static str) -> Span {
+    let began = if on() { ticks() } else { 0 };
     Span {
         name,
-        began: if on() { ticks() } else { 0 },
+        began,
+        cycles: if began != 0 { cycles() } else { 0 },
     }
 }
 
@@ -187,7 +234,8 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        let began = if on() { ticks() } else { 0 };
+        (self.name, self.began, self.cycles) = (name, began, if began != 0 { cycles() } else { 0 });
     }
 
     /// The span ends here.
@@ -196,10 +244,12 @@ impl Span {
 
     fn close(&mut self) {
         let began = std::mem::take(&mut self.began);
+        let from = std::mem::take(&mut self.cycles);
         if began != 0 {
+            let ran = ran_since(from);
             let now = ticks();
             if micros(now - began) >= SHORTEST {
-                put(Kind::Span, self.name, (began, now), 0, 0, 0);
+                put_ran(Kind::Span, self.name, (began, now), 0, 0, ran);
             }
         }
     }
@@ -294,11 +344,13 @@ pub(super) fn woken(name: &'static str, object: u64) {
     put(Kind::Wake, name, (t, t), object, 0, 0);
 }
 
-/// A call of the kernel's on `bytes` began at `t0`.
-pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
+/// A call of the kernel's on `bytes` began at `t0`, with the thread's
+/// cycles at `from` ([`cycles`]).
+pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64, from: u64) {
+    let ran = ran_since(from);
     let t1 = ticks();
     if micros(t1 - t0) >= 20 {
-        put(Kind::Kernel, name, (t0, t1), bytes, 0, 0);
+        put_ran(Kind::Kernel, name, (t0, t1), bytes, 0, ran);
     }
 }
 
@@ -362,75 +414,174 @@ pub(crate) fn title_thread() {
     }
 }
 
+/// `VICTORY_TIMELINE_SAMPLE=<names>` (diagnostics, off): threads of ours, by
+/// name and comma-separated (`victory-submit,victory-aside`), sampled too,
+/// about every 2 ms (the title's submitting threads every quarter of a
+/// millisecond). A sample keeps the first code words on the thread's stack
+/// (where it is: the system's, the driver's) and the first of our own image
+/// (who called). Why: run 157 (`VICTORY_TIMELINE_CYCLES=1`, the default)
+/// found the submitting thread 7.6-7.9 ms a frame in its spans neither on a
+/// processor nor in a wrapped wait, the aside thread 6.5-7.1, much of it at
+/// the same moments; a sample of a thread that is blocked shows where.
+fn sampled_names() -> Vec<String> {
+    std::env::var("VICTORY_TIMELINE_SAMPLE")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// Threads of ours to sample ([`sampled_names`]), while a timeline records.
+static OURS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// The loaded modules: from, to, whether it is our own image.
+fn code_ranges() -> Vec<(usize, usize, bool)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let ours = code_ranges as *const () as usize;
+    let mut modules = vec![std::ptr::null_mut(); 1024];
+    let mut needed = 0u32;
+    // SAFETY: our own process; the buffers are as large as said.
+    unsafe {
+        let process = GetCurrentProcess();
+        if K32EnumProcessModules(process, modules.as_mut_ptr(), (modules.len() * size_of::<usize>()) as u32, &mut needed) == 0 {
+            return Vec::new();
+        }
+        modules.truncate((needed as usize / size_of::<usize>()).min(modules.len()));
+        let mut ranges: Vec<(usize, usize, bool)> = modules
+            .iter()
+            .filter_map(|&module| {
+                let mut info = MODULEINFO::default();
+                (K32GetModuleInformation(process, module, &mut info, size_of::<MODULEINFO>() as u32) != 0).then(|| {
+                    let from = info.lpBaseOfDll as usize;
+                    let to = from + info.SizeOfImage as usize;
+                    (from, to, (from..to).contains(&ours))
+                })
+            })
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+}
+
+/// Whether `word` lies in a module of `ranges` ([`code_ranges`]), and if so
+/// whether in ours.
+fn in_code(ranges: &[(usize, usize, bool)], word: usize) -> Option<bool> {
+    let at = ranges.partition_point(|r| r.0 <= word).checked_sub(1)?;
+    let range = ranges.get(at)?;
+    (word < range.1).then_some(range.2)
+}
+
+/// Bytes of a sampled thread's stack kept, for one of ours.
+const OUR_STACK: usize = 16 << 10;
+
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own); and about every 2 ms where
+/// threads of ours are ([`sampled_names`]).
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::Threading::{
         OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
     };
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
-    let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    // A thread, its handle, the top of its stack (0: not known yet).
+    let mut open: Vec<(u32, *mut std::ffi::c_void, usize)> = Vec::new();
+    let code = if OURS.iter().any(|o| o.load(Ordering::Relaxed) != 0) { code_ranges() } else { Vec::new() };
+    let mut words = vec![0usize; OUR_STACK / 8];
+    let mut round = 0u64;
     while on() {
-        for place in &TITLES {
+        round += 1;
+        let ours_now = round.is_multiple_of(8);
+        let titles = TITLES.iter().map(|p| (false, p));
+        for (own, place) in titles.chain(OURS.iter().filter(|_| ours_now).map(|p| (true, p))) {
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
                 continue;
             }
-            let thread = match open.iter().find(|o| o.0 == id) {
-                Some(o) => o.1,
+            let slot = match open.iter().position(|o| o.0 == id) {
+                Some(at) => at,
                 None => {
                     // SAFETY: a thread of our own process.
                     let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
-                    open.push((id, handle));
-                    handle
+                    open.push((id, handle, 0));
+                    open.len() - 1
                 }
             };
+            let (thread, top) = (open[slot].1, open[slot].2);
             if thread.is_null() {
                 continue;
             }
-            let mut words = [0usize; 64];
             // SAFETY: zeroed is a valid CONTEXT; the thread is another one of
             // this process and runs on before anything here allocates or
             // locks; its stack is read from its pointer to the end of that
-            // page alone.
-            let at = unsafe {
+            // page alone, or (one of ours) to the top of its stack as asked
+            // before, at most `OUR_STACK` bytes.
+            let (at, sp, n) = unsafe {
                 let mut context = Aligned(std::mem::zeroed());
                 context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
                 if SuspendThread(thread) == u32::MAX {
                     continue;
                 }
                 let known = GetThreadContext(thread, &mut context.0) != 0;
+                let sp = context.0.Rsp as usize & !7;
+                let mut n = 0;
                 if known {
-                    let sp = context.0.Rsp as usize & !7;
-                    let n = ((sp | 0xfff) + 1 - sp) / 8;
+                    let end = if own && top > sp { top.min(sp + OUR_STACK) } else { (sp | 0xfff) + 1 };
+                    n = ((end - sp) / 8).min(words.len());
                     for (i, word) in words.iter_mut().enumerate().take(n) {
                         *word = (sp as *const usize).add(i).read_volatile();
                     }
                 }
                 ResumeThread(thread);
-                if known { context.0.Rip as usize } else { 0 }
+                (if known { context.0.Rip as usize } else { 0 }, sp, n)
             };
             let t = ticks();
-            // What lies near the instruction may be a return address; where
-            // the instruction is the system's, all of it may tell something.
-            let mut frames = [0usize; DEPTH];
-            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
-            for (frame, word) in frames.iter_mut().zip(near) {
-                *frame = word;
+            if own && top == 0 && sp != 0 {
+                let mut region: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: a plain query of our own address space.
+                if unsafe { VirtualQuery(sp as *const _, &mut region, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+                    open[slot].2 = region.BaseAddress as usize + region.RegionSize;
+                }
             }
-            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            let mut frames = [0usize; DEPTH];
+            if own {
+                // The first code words: where it is; then the first of ours:
+                // who called.
+                let half = DEPTH / 2;
+                let mut k = 0;
+                for &word in &words[..n] {
+                    if k < half && in_code(&code, word).is_some() {
+                        frames[k] = word;
+                        k += 1;
+                    }
+                }
+                let mut k = half;
+                for &word in &words[..n] {
+                    if k < DEPTH && in_code(&code, word) == Some(true) && !frames[..half].contains(&word) {
+                        frames[k] = word;
+                        k += 1;
+                    }
+                }
+            } else {
+                // What lies near the instruction may be a return address;
+                // where the instruction is the system's, all of it may tell
+                // something.
+                let near = words[..n].iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
+                for (frame, word) in frames.iter_mut().zip(near) {
+                    *frame = word;
+                }
+            }
+            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames), 0);
         }
         let until = ticks() + frequency() / 4000;
         while ticks() < until {
             std::hint::spin_loop();
         }
     }
-    for (_, handle) in open {
+    for (_, handle, _) in open {
         // SAFETY: opened above.
         unsafe { CloseHandle(handle) };
     }
@@ -542,7 +693,11 @@ pub(crate) fn presented() {
     }
     if !stage.began {
         stage.began = true;
-        stage.before = Some(super::report::Threads::now());
+        let before = super::report::Threads::now();
+        for (place, id) in OURS.iter().zip(before.named(&sampled_names())) {
+            place.store(id, Ordering::Relaxed);
+        }
+        stage.before = Some(before);
         tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
         begin();
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
@@ -622,7 +777,7 @@ pub(super) fn end() -> Data {
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
-    TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
+    TITLES.iter().chain(&OURS).for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
     let mut events = Vec::with_capacity(taken.min(EVENTS));
     for at in 0..taken.min(EVENTS) {

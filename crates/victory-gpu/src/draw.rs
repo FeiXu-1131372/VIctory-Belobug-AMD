@@ -2881,8 +2881,12 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let peeks = self.peek_before(list, p, None);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        peek_after(list, peeks);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -2895,6 +2899,74 @@ impl State {
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+    }
+
+    /// Diagnostics (`VICTORY_PEEK_UAV`, [`crate::peek`]): the buffer views
+    /// asked for of the compute pipeline `p` that is about to dispatch,
+    /// copied as the card has them now; with what to copy again after the
+    /// dispatch (the buffer, the view's offset in it). An indirect dispatch's
+    /// argument record too (`indirect`: the title's host copy and the record's
+    /// offset in it, the clamped record's buffer and offset, and its bytes).
+    #[cfg(feature = "diagnostics")]
+    fn peek_before(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        indirect: Option<((&ID3D12Resource, u64, u64), (&ID3D12Resource, u64), u32)>,
+    ) -> Vec<(ID3D12Resource, u64, crate::peek::Peek)> {
+        let Some(stage) = p.stages.first() else {
+            return Vec::new();
+        };
+        let frame = crate::frame::current();
+        let due = crate::peek::due(&stage.shader.hash, frame);
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let t = stage.translated();
+        let seq = crate::peek::next();
+        let peek = |view: String, address: u64, bytes: u64| crate::peek::Peek {
+            hash: stage.shader.hash.clone(),
+            view,
+            after: false,
+            frame,
+            seq,
+            indirect: indirect.is_some(),
+            address,
+            dwords: (bytes / 4) as u32,
+        };
+        let mut found = Vec::new();
+        for (kind, register, dwords) in due {
+            let name = crate::peek::view_name(kind, register);
+            let used = t.used.iter().find(|u| u.kind == kind && u.root == RootType::Table && u.lower_bound == register);
+            let view = used.and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Table(table)) => crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4),
+                _ => None,
+            });
+            let range = view.as_ref().and_then(|view| match *view {
+                View::Constant(address, size) => Some((address, u64::from(size))),
+                ref view => crate::descriptor::host::buffer_range(view),
+            });
+            let Some((address, len)) = range.filter(|&(_, len)| len >= 4) else {
+                once!(shader = %stage.shader.hash, view = %name, "peek: no buffer view of that register through a table");
+                continue;
+            };
+            let bytes = (u64::from(dwords) * 4).min(len & !3);
+            let Some(shadow) = crate::shadow::find(address, bytes) else {
+                once!(shader = %stage.shader.hash, view = %name, address, "peek: the view's buffer has no host copy");
+                continue;
+            };
+            let offset = shadow.offset(address);
+            found.push((shadow.buffer.clone(), offset, peek(name, address, bytes)));
+        }
+        if let Some(((title, offset, address), (clamped, at), stride)) = indirect {
+            let bytes = u64::from(stride.min(crate::peek::MOST * 4) & !3);
+            found.push((title.clone(), offset, peek("arguments".into(), address, bytes)));
+            found.push((clamped.clone(), at, peek("clamped arguments".into(), 0, bytes)));
+        }
+        for (buffer, offset, peek) in &found {
+            list.peek(buffer, *offset, u64::from(peek.dwords) * 4, peek.clone());
+        }
+        found
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4334,6 +4406,12 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        let peeks = if kind == DISPATCH {
+            self.peek_before(list, p, Some(((&args.buffer, offset, arguments), (&bounded, at), stride)))
+        } else {
+            Vec::new()
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4349,6 +4427,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
+        #[cfg(feature = "diagnostics")]
+        peek_after(list, peeks);
         if kind == DISPATCH {
             self.buffers_written();
         } else {
@@ -4379,6 +4459,19 @@ fn thread_dimensions() -> bool {
 }
 
 /// The groups of `size` threads that hold `threads`.
+/// Diagnostics ([`State::peek_before`]): the views peeked before a dispatch,
+/// peeked again after it (an indirect one's arguments only before).
+#[cfg(feature = "diagnostics")]
+fn peek_after(list: &HostList, peeks: Vec<(ID3D12Resource, u64, crate::peek::Peek)>) {
+    for (buffer, offset, peek) in peeks {
+        if peek.view.ends_with("arguments") {
+            continue;
+        }
+        let bytes = u64::from(peek.dwords) * 4;
+        list.peek(&buffer, offset, bytes, crate::peek::Peek { after: true, ..peek });
+    }
+}
+
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
 }

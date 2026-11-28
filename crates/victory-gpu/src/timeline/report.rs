@@ -36,6 +36,13 @@ unsafe extern "system" {
 }
 
 impl Threads {
+    /// The threads named `names` (`VICTORY_TIMELINE_SAMPLE`).
+    pub(super) fn named(&self, names: &[String]) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.all.iter().filter(|t| names.contains(&t.1.1)).map(|t| *t.0).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(super) fn now() -> Threads {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -614,6 +621,12 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         let _ = writeln!(text, "  {:6.1} ran {:6.1} waited  {:36} {}{look}", ran / frames, ms(waited) / frames, label(id), spans.join(", "));
     }
 
+    // Where threads were neither on a processor nor in a wrapped wait
+    // (`VICTORY_TIMELINE_CYCLES=1`).
+    if trace.events.iter().any(|e| e.ran != 0) {
+        off_processor(&mut text, trace, (start, stop), frames, before, after, &label);
+    }
+
     // Spans, all threads, each by name with what lies in it.
     let mut sums: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
     for e in trace.events.iter().filter(|e| matches!(e.kind, Kind::Span | Kind::Kernel | Kind::Sent) && e.t1 > start && e.t0 < stop) {
@@ -723,13 +736,16 @@ pub(super) fn chrome(
             )?,
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
-                let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+                let words: Vec<usize> = stack.iter().copied().filter(|a| *a != 0).collect();
+                let stack: Vec<String> = words.iter().map(|a| format!("{a:#x}")).collect();
+                let named: Vec<String> = words.iter().map(|a| names.of(*a)).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\",\"where\":\"{}\"}}}}",
                     escaped(&names.of(e.a as usize)),
                     e.a,
-                    stack.join(" ")
+                    stack.join(" "),
+                    escaped(&named.join(" < "))
                 )?;
             }
             Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
@@ -748,11 +764,12 @@ pub(super) fn chrome(
             _ => write!(
                 out,
                 ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"{:?}\",\"name\":\"{}\",\
-                 \"args\":{{\"a\":{},\"b\":{},\"cpu\":{cpu}}}}}",
+                 \"args\":{{\"a\":{},\"b\":{},\"cpu\":{cpu}{}}}}}",
                 e.kind,
                 escaped(e.name),
                 e.a,
-                e.b
+                e.b,
+                if e.ran == 0 { String::new() } else { format!(",\"cycles\":{}", e.ran) }
             )?,
         }
     }
@@ -783,6 +800,78 @@ pub(super) fn chrome(
         }
     }
     writeln!(out, "\n]}}")
+}
+
+/// The summary's part on time in spans neither on a processor nor in a
+/// wrapped wait: each span's own (its time less its cycles, less that of
+/// what lies in it: spans counted, waits whole), by thread and by span.
+/// Spans whose cycles were not counted (list calls, submissions sent) are
+/// part of the one around them.
+fn off_processor(
+    text: &mut String,
+    trace: &Trace,
+    (start, stop): (u64, u64),
+    frames: f64,
+    before: &Threads,
+    after: &Threads,
+    label: &dyn Fn(u32) -> String,
+) {
+    let per_tick = after.cycles.saturating_sub(before.cycles) as f64 / after.ticks.saturating_sub(before.ticks).max(1) as f64;
+    let ms = |ticks: f64| ticks * 1e3 / frequency() as f64;
+    let mut by: HashMap<(u32, String), f64> = HashMap::new();
+    let mut whole: HashMap<u32, f64> = HashMap::new();
+    for (&thread, spans) in &trace.spans {
+        // From, to, the time off a processor (NaN: not counted), the name
+        // (`None`: a wait).
+        let mut items: Vec<(u64, u64, f64, Option<String>)> = spans
+            .iter()
+            .map(|&i| &trace.events[i])
+            .filter(|e| e.t0 >= start && e.t1 <= stop)
+            .map(|e| {
+                let took = (e.t1 - e.t0) as f64;
+                let off = if e.ran == 0 { f64::NAN } else { (took - e.ran as f64 / per_tick.max(1e-9)).max(0.0) };
+                let name = if e.kind == Kind::Kernel { format!("kernel: {}", e.name) } else { e.name.to_string() };
+                (e.t0, e.t1, off, Some(name))
+            })
+            .collect();
+        items.extend(
+            trace.waits.get(&thread).into_iter().flatten().filter(|w| w.t0 >= start && w.t1 <= stop).map(|w| (w.t0, w.t1, (w.t1 - w.t0) as f64, None)),
+        );
+        items.sort_by_key(|i| (i.0, std::cmp::Reverse(i.1)));
+        let mut own: Vec<f64> = items.iter().map(|i| i.2).collect();
+        let mut open: Vec<usize> = Vec::new();
+        for (k, item) in items.iter().enumerate() {
+            while open.last().is_some_and(|&p| items[p].1 <= item.0) {
+                open.pop();
+            }
+            if !item.2.is_nan()
+                && let Some(&p) = open.iter().rev().find(|&&p| !items[p].2.is_nan() && items[p].1 >= item.1)
+            {
+                own[p] -= item.2;
+            }
+            open.push(k);
+        }
+        for (k, item) in items.iter().enumerate() {
+            if let (Some(name), false) = (&item.3, own[k].is_nan()) {
+                *by.entry((thread, name.clone())).or_default() += own[k];
+                *whole.entry(thread).or_default() += own[k];
+            }
+        }
+    }
+    let _ = writeln!(
+        text,
+        "\nneither on a processor nor in a wrapped wait, per frame (VICTORY_TIMELINE_CYCLES): by thread, then by the span it was in"
+    );
+    let mut whole: Vec<(u32, f64)> = whole.into_iter().collect();
+    whole.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (thread, sum) in whole.iter().filter(|w| ms(w.1) / frames >= 0.1).take(16) {
+        let _ = writeln!(text, "  {:7.2} ms  {}", ms(*sum) / frames, label(*thread));
+    }
+    let mut by: Vec<((u32, String), f64)> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for ((thread, name), sum) in by.iter().filter(|w| ms(w.1) / frames >= 0.05).take(40) {
+        let _ = writeln!(text, "  {:7.2} ms  {name}  on {}", ms(*sum) / frames, label(*thread));
+    }
 }
 
 /// Writes both files.
@@ -821,7 +910,31 @@ mod tests {
             stack: 0,
             cpu: 0,
             kind,
+            ran: 0,
         }
+    }
+
+    /// `VICTORY_TIMELINE_CYCLES`: a span's own time off a processor is its
+    /// time less its cycles, less what lies in it (waits whole, spans their
+    /// own).
+    #[test]
+    fn time_off_a_processor_is_each_spans_own() {
+        let ms = frequency() / 1000;
+        let mut outer = event(Kind::Span, "outer", 7, (0, 10 * ms), 0, 0);
+        outer.ran = 4 * ms;
+        let wait = event(Kind::Wait, "WaitOnAddress", 7, (ms, 3 * ms), 0, 0);
+        let mut inner = event(Kind::Span, "inner", 7, (4 * ms, 8 * ms), 0, 0);
+        inner.ran = 2 * ms;
+        let trace = Trace::new(vec![outer, wait, inner], &[]);
+        let before = Threads::default();
+        let after = Threads { cycles: 1000, ticks: 1000, ..Threads::default() };
+        let mut text = String::new();
+        off_processor(&mut text, &trace, (0, 10 * ms), 1.0, &before, &after, &|id| id.to_string());
+        // outer: 10 - 4 = 6 off, less the wait's 2 and inner's 2; inner: 4 - 2.
+        assert!(text.contains("   4.00 ms  7
+"), "{text}");
+        assert!(text.contains("   2.00 ms  outer  on 7"), "{text}");
+        assert!(text.contains("   2.00 ms  inner  on 7"), "{text}");
     }
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
