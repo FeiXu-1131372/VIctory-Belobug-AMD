@@ -1300,12 +1300,10 @@ pub(crate) fn module() -> HleModule {
 
 /// A scripted key: held from the first time to the second, and its virtual
 /// key code.
-#[cfg(any(test, feature = "diagnostics"))]
 type ScriptedKey = (Duration, Duration, u8);
 
 /// `<seconds>:<key>` or `<from>-<to>:<key>` entries, separated by commas or
 /// line breaks; `#` starts a comment. Entries that do not parse are skipped.
-#[cfg(any(test, feature = "diagnostics"))]
 fn parse_keys(list: &str) -> Vec<ScriptedKey> {
     let entries = list
         .lines()
@@ -1337,7 +1335,6 @@ fn parse_keys(list: &str) -> Vec<ScriptedKey> {
 }
 
 /// The keys of `keys` held `at` that long after their start.
-#[cfg(any(test, feature = "diagnostics"))]
 fn held(keys: &[ScriptedKey], at: Duration) -> Vec<u8> {
     keys.iter()
         .filter(|&&(from, to, _)| (from..to).contains(&at))
@@ -1347,7 +1344,6 @@ fn held(keys: &[ScriptedKey], at: Duration) -> Vec<u8> {
 
 /// The keys of `VICTORY_KEYS_FILE`, read again whenever the file changes
 /// (its modification time or length); a file that is gone holds no keys.
-#[cfg(any(test, feature = "diagnostics"))]
 struct KeysFile {
     path: std::path::PathBuf,
     /// When the file is looked at next.
@@ -1359,7 +1355,6 @@ struct KeysFile {
     keys: Vec<ScriptedKey>,
 }
 
-#[cfg(any(test, feature = "diagnostics"))]
 impl KeysFile {
     /// Ten looks a second: a key list's times are in tenths of seconds or
     /// more, and a look is a file system query on the title's input thread.
@@ -1523,7 +1518,6 @@ mod host {
             // Buttons and sticks both (W/A/S/D walk, I/J/K/L turn the
             // camera, Z/C the triggers), so a scene can move the player and
             // aim the camera; an axis takes whichever is pushed further.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 let keys: Vec<KeyState> = scripted()
                     .into_iter()
@@ -1537,10 +1531,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1696,7 +1687,8 @@ mod host {
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     ///
-    /// `VICTORY_KEYS_FILE=<path>` (diagnostics builds; unset: off) adds the
+    /// `VICTORY_KEYS_FILE=<path>` (unset: off; release builds too, so a scene can
+    /// drive a build without diagnostics) adds the
     /// keys of a file in the same form, which may also put entries on lines
     /// of their own and `#` comments. The file is looked at ten times a
     /// second; whenever it changes, its list replaces the one before and its
@@ -1704,7 +1696,6 @@ mod host {
     /// the run (`scripts\metrics\scenario.ps1`) writes the next keys when what
     /// it waits for has happened, so a slow start does not throw them off as
     /// it does fixed seconds. Each change read is logged (`keys file read`).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<ScriptedKey>)> = LazyLock::new(|| {
             (Instant::now(), parse_keys(&std::env::var("VICTORY_KEYS").unwrap_or_default()))

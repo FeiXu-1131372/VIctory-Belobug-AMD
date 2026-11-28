@@ -1533,8 +1533,19 @@ and the 8-pixel grid is now placed:
   results are not what makes the blocks. Taking the tracer away changes nothing visible, which fits a trace list that
   is never used, with every tile filled with its average [guess]. That points back at the threshold and list-size
   inputs, the counters above among them.
-- **Next:** read those counters in the room. A dump of the tile targets, or a read of the counter buffer, would show
-  whether any tile is ever put on the trace list.
+- **The counters read in the room (159, 162; `VICTORY_PEEK_UAV`) [measured].** Each frame runs the clear, the arguments
+  program, the mask generator, the arguments program again, then the ray trace (indirect).
+  - The mask generator does put tiles on the trace list: entry 4 reaches 0x72 to 0x1170 a frame.
+  - The arguments program then writes that count into one arguments buffer (u50).
+  - The ray trace's indirect dispatch reads its arguments from another, the slot after the counters (u51). It is 0 in
+    every frame sampled, before and after the host's clamp.
+  - So the trace never runs a group, and every tile keeps its fill: the blocks, and why skipping it (154) changed
+    nothing. The threshold of 0 is legal (the clear only raises it when the list runs near full).
+  - It is the title's design [code]. The ray trace reads list 2 (u49 records, counted in entry 5, copied to u51), which
+    takes only tiles of lights flagged for it, none in the room. The u48 list (entry 4, copied to u50) feeds the shadow
+    denoiser `0ea6fac38d096770`. 164 shows the denoiser dispatched with exactly entry 4's count every frame (0xb8, 0x64).
+    So the tile choice, the trace and the denoiser all run as written; the blocks come from a later pass. Chase stopped
+    here (the 10 ms rule doesn't gate quality, but the runs have stopped paying).
 
 ### A 21 MB copy the title never reads (`[readtrap-1129]`, `[noback-1129]`, opus-researcher's, 131, 134-136)
 
@@ -1772,6 +1783,31 @@ the release profile (thin LTO, one codegen unit), built with diagnostics so the 
 same within the spread of two runs. The submitting thread's time is in system calls, the driver and waits, not in
 code the compiler could tighten; every figure measured on diag stands for the shipped build.
 
+### Clean baselines: ours without diagnostics, VIctory-NVIDIA clean, its frame generation (`[clean-1129]`, 165, 166)
+
+An outside review pointed out that 140 still had the diagnostics feature, and that VIctory-NVIDIA's runs of
+2026-11-28 16:24-17:30 fell inside the stuck status-line hour (`[defaults3-1128]`). All four runs below went
+back to back on 2026-11-29 07:29-07:44 NZST, the same path (sunroom-fast: start, skip the bar scene, turn, walk
+into the cell block, measure), Series S, the machine otherwise quiet; one run each [measured]:
+
+| Run | Build | fps | ms a frame | Frames shown |
+|---|---|---|---|---|
+| 165-ourclean | ours, diag profile with diagnostics (0e1213a + recheck-1129, off), plain NVIDIA default | 17.9 | 56 | 17.9 |
+| 166-relclean | ours, release profile **without** diagnostics, same source | **19.46** | 51.6 | 19.5 |
+| gh-clean-seriess | VIctory-NVIDIA 8fc2254, its release build, `-SeriesS -Dlss off`, its own harness | 13.80 | 72.5 | 13.8 |
+| gh-fg4-seriess | VIctory-NVIDIA 9300875, its release build, `-SeriesS -Dlss quality -FrameGen -FrameGenX 4` | 15.73 | 63.6 | about 64 |
+
+- **Diagnostics cost about 4 ms**, inside two runs' spread (±8-9 %): no lever, and the diag figures stand.
+- **Ours draws real frames about 20 ms faster than VIctory-NVIDIA** on the same machine and path, so porting its
+  engine-side mechanisms is not a speed lever for us; its DLSS Super Resolution and Frame Generation are what ours
+  lacks.
+- **Its DLSS Frame Generation runs on this card and title:** Streamline's proxy device and swap chain, Reflex on,
+  and once a second "16 presents with it on, 0 off, 64 frames shown by it" through the measured window. With
+  DLSS Quality its base frame rate was not lower than without DLSS (15.7 against 13.8, one run each).
+- **Its interface is not split from the picture:** "0 presents tagged" with the colour without the interface, so
+  the title's interface goes through the generated frames [code].
+- Scripted keys (`VICTORY_KEYS_FILE`) now work in a build without diagnostics, which 166 needed.
+
 ### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
 
 opus-researcher's spans (137, a timeline at 120 s; its profile 100-130 s overlapped it, which slows VirtualProtect, but
@@ -1844,6 +1880,52 @@ textures are on the card" may [guess]. Parked; the warning now names its frame, 
 64 KiB block compared with title memory), 150 s in the room at 7.8 fps under the check: no copy stale three times
 in a row. So writes the watch misses are not behind the missing people and still faces, as far as the sample sees;
 the 0x1c8 pipelines stay the lead.
+
+### Textures the title paints through another address (`[recheck-1129]`, opus-researcher's, 164)
+
+**From the code.** Some textures picked by index have pages the title also shows at another address. The write watch
+never sees a repaint made through that other address. Only the looks after the upload find one (`RECHECK_FRAMES` in
+`draw.rs`, at 4, 12, 40, 120 and 400 frames). The looks have two gaps:
+- A look hashes three 16 KiB windows of a texture over 48 KiB (`texture::fingerprint`), so a change between the
+  windows is never seen.
+- After the last look the slot leaves the queue, so a later repaint stays off the card for the rest of the run.
+
+**156** (`20261129-061441-touched.log`, read after the run): the warning "changed after its upload with nothing to
+tell of it" reached its cap of 200 by frame 1757. The same textures came back again and again (one address 13 times),
+0.5 to 8 MB each, with 9 to 127 blocks shown elsewhere. A face texture frozen this way would explain the still faces
+[guess].
+
+**`VICTORY_RECHECK_ELSEWHERE=1`** (new, off by default). It covers only slots with a page shown elsewhere:
+- the look reads every byte (`texture::fingerprint_whole`);
+- past the old last look, the slot is looked at again every 120 frames;
+- its log line counts the changes the old rule would have missed.
+
+**Run 164** (`20261129-072417-roomcheck.log`). Set-up:
+- build 07:23 of 0e1213a, with this change uncommitted;
+- the room scene, the NVIDIA defaults and the run script's switches;
+- a UAV peek (`VICTORY_PEEK_UAV`) in the same run.
+
+Over its 1 min 51 s of lines:
+- 40,291 slots covered and 383,816 looks; 19,730 slots looked at past the old last look.
+- 4 changes the three windows did not see, in three slots (0.2, 2.2 and 3.7 MB, the last twice), all at the first look
+  after an upload.
+- 6 changes found past the old last look, all in frame 1984: three slots that go together (2.2 MB and twice
+  0.5 MB, 34 and 9 blocks shown elsewhere), each counted twice in that frame. These are the sizes of 156's most
+  repeated textures. The windows did see these changes; the old rule had stopped looking.
+- No picture was compared: the room has no face close up.
+
+So both gaps occur in the room.
+
+**Cost: not measured.**
+- 164 drew about 6,000 draws a frame against 156's 2,700 to 3,000, and the peek ran too. Its 57 to 74 ms a frame
+  says nothing of the switch.
+- The heap pass's texture part took 8 to 14 ms a frame against 2 to 4 in 156, on the thread beside the recording.
+- Waiting for that pass at the lists' close took 2 to 8 ms a frame against 7 to 9.
+- The likely cost is covering 40,000 slots, not only the few the title repaints [EST]. A cheaper form would cover only
+  slots already found changed once.
+
+**What follows:** kept off. Next is the user's face scene, on against off, for both the picture and the cost. The path
+is shared with AMD, which this PC cannot test.
 
 ### More windows in mapped card memory, and a core of its own (`[winroom-1128]`, `[lanecore-1128]`, 112, 113 against 111)
 

@@ -10292,6 +10292,9 @@ impl Meter {
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
+                if let Some(line) = crate::draw::elsewhere_line() {
+                    tracing::info!("{line}");
+                }
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }

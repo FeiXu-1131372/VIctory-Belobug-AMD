@@ -1587,6 +1587,33 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// [`fingerprint`] of every byte of title memory `[at, at + len)`, not of
+/// three windows of it (`VICTORY_RECHECK_ELSEWHERE`, in `crate::draw`);
+/// never 0. Read through the kernel in 64 KiB pieces, so pages not there
+/// count as zeros.
+pub(crate) fn fingerprint_whole(at: u64, len: u64) -> u64 {
+    const PIECE: usize = 64 << 10;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let len = len as usize;
+    let mut print = 0u128;
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        read.resize(PIECE, 0);
+        let mut from = 0;
+        while from < len {
+            let bytes = PIECE.min(len - from);
+            read[..bytes].fill(0);
+            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            from += bytes;
+        }
+    });
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging

@@ -743,6 +743,77 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Whether a texture picked by index whose pages the title also shows at
+/// other addresses is looked at whole, and for as long as it lives
+/// (`VICTORY_RECHECK_ELSEWHERE=1`; off by default until measured). What the
+/// title paints at the other address is never told by the write watch here,
+/// so the looks of [`RECHECK_FRAMES`] are all there is for such a texture.
+/// Those read three 16 KiB windows of one over 48 KiB
+/// ([`crate::texture::fingerprint`]) and end after the last: a texture
+/// repainted between the windows, or after the last look (about 576 frames
+/// after its upload), stays as it was on the card for the rest of the run.
+/// With the switch, the look at such a slot reads every byte
+/// ([`crate::texture::fingerprint_whole`]), and where the old rule ends it
+/// comes again every [`ELSEWHERE_EVERY`] frames. Its line in the log counts
+/// the changes the old rule would have missed. Shared by every card; not
+/// measured on AMD.
+fn recheck_elsewhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_ELSEWHERE").is_some_and(|v| v == "1"))
+}
+
+/// Frames between the looks that go on past the last of [`RECHECK_FRAMES`]
+/// ([`recheck_elsewhere`]).
+const ELSEWHERE_EVERY: u64 = 120;
+
+/// With [`recheck_elsewhere`]: by slot, the whole fingerprint of the memory
+/// of the slots it covers, taken at their upload.
+static WHOLE_PRINTS: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> = std::sync::Mutex::new(None);
+
+/// With [`recheck_elsewhere`], since the start: looks at the slots it
+/// covers; changes those found that the three windows did not; changes
+/// found by looks past the old last one; slots looked at past it.
+static ELSEWHERE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With [`recheck_elsewhere`]: notes the whole fingerprint of slot `index`'s
+/// memory `[at, at + len)` if the title shows any of its pages at another
+/// address too; forgets the slot's otherwise.
+fn note_whole_print(index: u32, at: u64, len: u64) {
+    if !recheck_elsewhere() {
+        return;
+    }
+    let print = crate::inplace::any_shown_elsewhere(at as usize & !0xffff, (at + len) as usize)
+        .then(|| crate::texture::fingerprint_whole(at, len));
+    let mut prints = WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let prints = prints.get_or_insert_with(Default::default);
+    match print {
+        Some(print) => prints.insert(index, print),
+        None => prints.remove(&index),
+    };
+}
+
+/// With [`recheck_elsewhere`]: the whole fingerprint noted for slot `index`
+/// ([`note_whole_print`]), if it is one the switch covers.
+fn whole_print(index: u32) -> Option<u64> {
+    if !recheck_elsewhere() {
+        return None;
+    }
+    WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&index).copied()
+}
+
+/// With [`recheck_elsewhere`]: its line for the log.
+pub(crate) fn elsewhere_line() -> Option<String> {
+    recheck_elsewhere().then(|| {
+        let [looks, windows, late, kept] = [0, 1, 2, 3].map(|i| ELSEWHERE[i].load(Ordering::Relaxed));
+        let slots = WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |p| p.len());
+        format!(
+            "textures picked by index and shown at other addresses too, looked at whole and for as long as they live \
+             (VICTORY_RECHECK_ELSEWHERE=1), since the start: {looks} looks, {slots} slots noted; changes found that the \
+             three windows did not: {windows}; changes found past the old last look: {late}; slots looked at past it: {kept}"
+        )
+    })
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2453,11 +2524,38 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let windows_same = crate::texture::fingerprint(at, len) == print;
+                // `VICTORY_RECHECK_ELSEWHERE`: a slot whose pages are shown
+                // elsewhere too is looked at whole, and on past the last look.
+                let whole = whole_print(index);
+                let past_last = usize::from(looks) >= RECHECK_FRAMES.len();
+                let same = match whole {
+                    Some(was) => {
+                        let same = crate::texture::fingerprint_whole(at, len) == was;
+                        ELSEWHERE[0].fetch_add(1, Ordering::Relaxed);
+                        if !same && windows_same {
+                            ELSEWHERE[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if !same && past_last {
+                            ELSEWHERE[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        same
+                    }
+                    None => windows_same,
+                };
+                if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                        }
+                        // Past the old last look: every `ELSEWHERE_EVERY` frames.
+                        None if whole.is_some() => {
+                            if !past_last {
+                                ELSEWHERE[3].fetch_add(1, Ordering::Relaxed);
+                            }
+                            let looks = RECHECK_FRAMES.len() as u8;
+                            host.texture_slot_recheck(index, write, frame + ELSEWHERE_EVERY, (at, len), print, looks, uploaded)
                         }
                         None => host.texture_slot_done(index, write, None),
                     }
@@ -2483,6 +2581,8 @@ impl State {
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
+                        // (`VICTORY_RECHECK_ELSEWHERE`: found by the whole look alone.)
+                        whole_only = whole.is_some() && windows_same,
                         changed = n + 1,
                         // The frame it was found in, to line up with pictures by frame.
                         frame,
@@ -2640,6 +2740,7 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        note_whole_print(index, at, len);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -2765,6 +2866,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    note_whole_print(index, at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
