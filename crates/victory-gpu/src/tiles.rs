@@ -548,6 +548,9 @@ impl Tiled {
             let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
             let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
             let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+            // (`VICTORY_SEND_BESIDE`: behind the lists the thread beside still
+            // holds.)
+            crate::host::before_tile_mappings();
             let began = std::time::Instant::now();
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;

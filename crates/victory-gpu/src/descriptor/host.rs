@@ -2833,25 +2833,62 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                views.made.clear();
+                views.begin_recording();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            match views.made.get(&words).map(|m| view_again(m.recording, recording, m.stable)) {
+                None => {
+                    let view = super::view_at(words[1], words[2])?;
+                    let at = 2 * views.made.len() as u32;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    HOME.set(None);
+                    let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                    let stable = views.keep && HOME.get() == Some(true);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    if views.keep {
+                        views.counts[2] += 1;
+                    }
+                    views.made.insert(words, ListView { view, at, twin, kept, listed, recording, stable });
                 }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                Some(Again::Remade) => {
+                    // Kept from an earlier list, and not to be taken as it
+                    // is (a texture's, or of a copy that may go or change):
+                    // made again in its slots, as a new one is.
+                    let at = views.made.get(&words)?.at;
+                    let view = super::view_at(words[1], words[2])?;
+                    let twin = twinned(&view);
+                    HOME.set(None);
+                    let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                    let stable = views.keep && HOME.get() == Some(true);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.counts[1] += 1;
+                    let made = views.made.get_mut(&words)?;
+                    *made = ListView { view, at, twin, kept, listed, recording, stable };
+                }
+                Some(Again::Taken) => {
+                    // Kept from an earlier list, as it was made: what that
+                    // list knew of it (brought up to date, noted) is its own.
+                    views.counts[0] += 1;
+                    let made = views.made.get_mut(&words)?;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                    made.recording = recording;
+                }
+                Some(Again::Same) => {}
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -3953,6 +3990,7 @@ fn buffer_srv(
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    HOME.set(Some(std::sync::Arc::ptr_eq(&home, &shadow) && !shadow.outside_buffers()));
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4069,6 +4107,7 @@ fn buffer_uav(
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    HOME.set(Some(std::sync::Arc::ptr_eq(&home, &shadow) && !shadow.outside_buffers()));
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -6208,6 +6247,12 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// The recording it was last made or taken for.
+    recording: u64,
+    /// With [`keep_list_views`]: a buffer's view whose copy is a title buffer's
+    /// ([`HOME`]), which a later list of this thread takes as it is while no
+    /// buffer came, went or got its copy.
+    stable: bool,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6226,6 +6271,16 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// With [`keep_list_views`]: the count of the buffers' changes
+    /// ([`crate::shadow::buffers_changed`]) when the views were last kept or
+    /// let go.
+    changed: u64,
+    /// Whether the views of this recording are kept for the next
+    /// ([`keep_list_views`] when it began).
+    keep: bool,
+    /// Of this thread, not yet in [`LIST_VIEWS_KEPT`]: views taken from an
+    /// earlier list, made again, made new.
+    counts: [u64; 3],
 }
 
 impl ListViews {
@@ -6245,8 +6300,49 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+                changed: 0,
+                keep: false,
+                counts: [0; 3],
+            })
         }
+    }
+
+    /// Another recording begins on this thread: its views are let go, as
+    /// they always were, or kept ([`keep_list_views`]).
+    fn begin_recording(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let keep = keep_list_views();
+        let now = if keep { crate::shadow::buffers_changed() } else { 0 };
+        let begun = list_begun(keep, self.changed, now, self.made.len());
+        if self.keep || keep {
+            for (i, n) in std::mem::take(&mut self.counts).into_iter().enumerate() {
+                if n > 0 {
+                    LIST_VIEWS_KEPT[i].fetch_add(n, Relaxed);
+                }
+            }
+            if !self.made.is_empty() {
+                let counted = match begun {
+                    Begin::Kept => Some(3),
+                    Begin::Changed => Some(4),
+                    Begin::Full => Some(5),
+                    Begin::Off => None,
+                };
+                if let Some(i) = counted {
+                    LIST_VIEWS_KEPT[i].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if begun != Begin::Kept {
+            self.made.clear();
+        }
+        self.changed = now;
+        self.keep = keep;
     }
 
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -6257,6 +6353,149 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// Of the last buffer view made on this thread ([`buffer_srv`],
+    /// [`buffer_uav`]): whether its copy is a title buffer's, the one
+    /// [`crate::shadow::find`] gives while no buffer comes, goes or gets its
+    /// copy (not a window outside buffers, which is let go when idle, nor a
+    /// copy of the view's own bytes, [`view_home`]). None: no buffer view.
+    static HOME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_LIST_VIEWS_KEEP=1`: a thread keeps the views it made for a list's
+/// tables ([`ListViews`]) for the next lists it records: those of buffers
+/// whose copy is a title buffer's ([`HOME`]) it takes as they are, while no
+/// buffer came, went or got its copy ([`crate::shadow::buffers_changed`],
+/// which `crate::shadow::find`'s own memory of answers stands on too); the
+/// others it makes again in each list, as before. Each list made its views
+/// anew (204 lists and 15,450 raw twins of buffer views a frame, run
+/// 20261128-202620-defB6), and the making was some 14 % of the list threads'
+/// busy samples (profile fastprof2). Off by default: not measured. With
+/// `VICTORY_AB` naming it (diagnostics builds), on and off while the title
+/// runs.
+fn keep_list_views() -> bool {
+    static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if let Some(bit) = crate::ab::bit("VICTORY_LIST_VIEWS_KEEP") {
+            return Err(bit);
+        }
+        Ok(std::env::var_os("VICTORY_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
+    });
+    match *asked {
+        Ok(on) => on,
+        #[cfg(feature = "diagnostics")]
+        Err(bit) => crate::ab::on(bit),
+        #[cfg(not(feature = "diagnostics"))]
+        Err(_) => false,
+    }
+}
+
+/// What a thread does with its views when it begins recording another list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Begin {
+    /// Let go, as without [`keep_list_views`].
+    Off,
+    /// Kept.
+    Kept,
+    /// Let go: a buffer came, went or got its copy since they were kept or
+    /// let go last.
+    Changed,
+    /// Let go: they fill half the slots, and a list may want many.
+    Full,
+}
+
+fn list_begun(keep: bool, was: u64, now: u64, made: usize) -> Begin {
+    if !keep {
+        Begin::Off
+    } else if was != now {
+        Begin::Changed
+    } else if 2 * made as u64 >= u64::from(ListViews::SLOTS) / 2 {
+        Begin::Full
+    } else {
+        Begin::Kept
+    }
+}
+
+/// How a view a thread has is used for `recording`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Again {
+    /// Made or taken for this recording already: as it is.
+    Same,
+    /// Kept from an earlier list: taken as it is.
+    Taken,
+    /// Of an earlier list, and not to be taken as it is: made again.
+    Remade,
+}
+
+fn view_again(made_for: u64, recording: u64, stable: bool) -> Again {
+    if made_for == recording {
+        Again::Same
+    } else if stable {
+        Again::Taken
+    } else {
+        Again::Remade
+    }
+}
+
+/// With [`keep_list_views`], since the last frame line: views taken from an
+/// earlier list, made again, made new; lists begun with views kept, with
+/// them let go for a buffer's change, for want of room.
+static LIST_VIEWS_KEPT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// With the frame line (`super::sync_line`). Nothing while [`keep_list_views`]
+/// is off.
+pub(crate) fn list_views_kept_line(frames: f64) {
+    let n = [0, 1, 2, 3, 4, 5].map(|i| LIST_VIEWS_KEPT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if n.iter().all(|&x| x == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "views of lists' tables kept by the recording threads from one list to the next (VICTORY_LIST_VIEWS_KEEP=1), per frame: \
+         {:.0} taken from an earlier list, {:.0} made again (not of a title buffer's copy), {:.0} made new; lists begun with them \
+         kept {:.1}, with them let go for a buffer that came, went or got its copy {:.1}, for want of room {:.1}",
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5]
+    );
+}
+
+#[cfg(test)]
+mod kept_views_tests {
+    use super::{Again, Begin, ListViews, list_begun, view_again};
+
+    #[test]
+    fn views_are_let_go_unless_kept_and_nothing_changed() {
+        // Off: let go whatever else holds.
+        assert_eq!(list_begun(false, 7, 7, 1), Begin::Off);
+        assert_eq!(list_begun(false, 0, 0, 0), Begin::Off);
+        // A buffer came, went or got its copy since: let go.
+        assert_eq!(list_begun(true, 7, 8, 1), Begin::Changed);
+        // The first list with the switch on: nothing was looked at before.
+        assert_eq!(list_begun(true, 0, 1, 0), Begin::Changed);
+        // Nothing changed: kept.
+        assert_eq!(list_begun(true, 7, 7, 0), Begin::Kept);
+        assert_eq!(list_begun(true, 7, 7, 100), Begin::Kept);
+    }
+
+    #[test]
+    fn half_the_slots_are_left_for_the_next_list() {
+        let half = (ListViews::SLOTS / 4) as usize; // two slots a view
+        assert_eq!(list_begun(true, 3, 3, half - 1), Begin::Kept);
+        assert_eq!(list_begun(true, 3, 3, half), Begin::Full);
+        // A change counts first.
+        assert_eq!(list_begun(true, 3, 4, half), Begin::Changed);
+    }
+
+    #[test]
+    fn only_a_stable_view_of_an_earlier_list_is_taken_as_it_is() {
+        assert_eq!(view_again(5, 5, false), Again::Same);
+        assert_eq!(view_again(5, 5, true), Again::Same);
+        assert_eq!(view_again(4, 5, true), Again::Taken);
+        assert_eq!(view_again(4, 5, false), Again::Remade);
+    }
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

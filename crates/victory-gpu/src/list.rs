@@ -187,6 +187,19 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Whether any part of title list `this` (its earlier wait-cut parts or its
+/// final host list) asked the builder for structure sizes.
+#[cfg(windows)]
+pub(crate) fn asks_sizes(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists, closed.
+    let list = unsafe { &*this.cast::<List>() };
+    list.host.as_ref().is_some_and(crate::memory::list_asks_sizes)
+        || list.earlier.iter().any(|part| crate::memory::list_asks_sizes(&part.host))
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its

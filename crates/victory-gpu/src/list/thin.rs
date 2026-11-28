@@ -240,6 +240,7 @@ impl Recording {
 
     /// Whether the recording may contain a structure-size query (set on the
     /// title thread before submission).
+    #[allow(dead_code)]
     pub(crate) fn may_ask_sizes(&self) -> bool {
         self.may_ask_sizes.load(Acquire)
     }
@@ -289,7 +290,7 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
-                let asks = super::host_list(back).is_some_and(crate::memory::list_asks_sizes);
+                let asks = super::asks_sizes(back);
                 self.asks_sizes.store(asks, Release);
                 self.done.store(true, Release);
                 self.moved.notify_all();

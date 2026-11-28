@@ -1224,6 +1224,188 @@ threads, one submission ahead) and the ordered commit. Asked: a patch for rememb
 (`VICTORY_CLEAN_MEMO`) and a design for the split in measurable slices. Free runs queued: `VICTORY_WIDE_SPIN`
 50 and 200, `VICTORY_JOIN_PARTS=16`.
 
+### The title's own threads: one does about 23 ms of its code a frame (`[fastprof2-1128]`, reading only)
+
+The stack profile of 17-fastprof2 (`probes\profile-fastprof2.txt`, 1,848 rounds of phase 3, frames of about
+103 ms), read again on 2026-11-28 at 20:00 NZST, samples by the module of their leaf:
+- The thread that presents (23312) is in the title's code 28.7 % of its samples, and 25.9 % of them sit in
+  one loop (`+0x4fb0be0` to `+0x4fb0c30`, under the frame loop at `+0x1209a0`): a spin-wait. Its work is
+  2.8 % of a frame, about 3 ms; the rest is waiting.
+- All the title's threads together: 0.82 threads' worth of title code, about 84 ms a frame over some
+  ten threads.
+- One thread (31828) does 22.5 % of a frame in title code, about 23 ms, with no single hot place, and
+  waits in `ZwWaitForSingleObject` for most of the rest (1,214 of 1,848 samples).
+
+For 120 real frames that thread's share must come down to 8 ms, beside ours and the card's. The console's
+slower processor fits the same work in a 33 ms frame, so the title's code is likely slowed here. Three
+suspects, none measured: the thread on an efficiency core (6 + 8 cores on the i5-13600K); our changes of
+protection (374 blocks made read-only a frame, 14.7 ms, run 65-def) and the TLB flushes they cause on every
+core of the process; 4 KiB pages where the console gives 64 KiB and 2 MiB.
+
+Corrected by the next section: the loop is the title's frame throttle, a wait for the card, not work.
+
+### What the frame waits for: the title's throttle, our submitting thread, then the card (`[bc-prof-1128]`, `[nsight-1128]`)
+
+Run 84-bc-prof: develop-ee's 20:14 build (f01659b and the shared tree's changes), the NVIDIA defaults,
+sunroom-fast, a stack profile from 92 to 117 s and a timeline of 20 frames at 100 s. 14.98 fps (68.9 ms, 12
+readings, +-9.2 %); the timeline's frames 60.3 ms.
+
+- **The chain.** Back through the frames, per frame: 19.8 ms on title thread 26012 (17.1 outside our spans),
+  12.5 ms on the submitting thread, 4.95 ms woken and not yet running, 2.0 ms on the card.
+- **What 26012 does.** Of its 354 samples: about 90 in the loop of the section above, 134 in `Sleep(0)`
+  called from that loop, 87 in `ZwWaitForSingleObject`, about 20 elsewhere. The loop is the title's frame
+  throttle: it keeps two frames in flight, and with two out it waits for the older one's 64-bit counter
+  to reach its value (`monitorx`/`mwaitx`, our `pause`, then `Sleep(0)`, again). The counter is the card's
+  fence for that frame, which we write when the frame's work has landed. So the chain's "title code" is a
+  wait for the submitting thread and the card. The timeline cannot see who ends a wait on memory.
+- **Core waits.** The 4.95 ms of "woken, not running" are mostly title threads: 34788 (mask `0x1f00`,
+  waits of 20.5, 7.1 and 4.2 ms) and 20384 (`0xff`, 19.5 and 3.7 ms). `0x1f00` holds 11 title threads on
+  logical processors 8 to 12, beside our own threads on the fast cores; processors 14 to 19 run nothing.
+  Yet the masks A/B gave no measurable difference: 79-bc-affon (applied as asked, the default) 15.62 fps
+  (64.3 ms, 6 readings, +-8.1 %), 80-bc-affoff (`VICTORY_TITLE_AFFINITY=0`) 14.98 fps (67.1 ms, 5
+  readings, +-9.9 %).
+
+Nsight Graphics 2026.4 GPU Trace, run nsight-20261128-204523: the same build, play.ps1's and run.ps1's
+switches with `VICTORY_D3D12_ADAPTER=NVIDIA`, the save of sunroom-fast, 3 frames from 170 s (78.4, 81.5 and
+75.4 ms under the trace), Top-Level Triage and the shader profiler. Per frame:
+
+| the card | ms |
+|---|---|
+| drawing queue: submissions running | 34.2 |
+| drawing queue: any action running | 30.0 |
+| drawing queue: idle between submissions | 42.2, of it one gap of 22 to 39 ms |
+| our copies on the drawing queue (`CopyBufferRegion` 93 lists of 698 copies, `CopyTextureRegion` 161) | 3.4 + 1.5 |
+| copy queues | 2.6 |
+
+The title's own actions, about 3,700 a frame (2,061 `Dispatch`, 1,020 `ExecuteIndirect` draws, 397
+`ExecuteIndirect` dispatches, 157 `DispatchMesh`, 74 `DrawInstanced`), by length:
+
+| length | a frame | ms |
+|---|---|---|
+| under 2 us | 2,499 | 0.96 |
+| 2 to 10 us | 882 | 4.18 |
+| 10 to 50 us | 270 | 5.66 |
+| 50 to 200 us | 61 | 5.96 |
+| 0.2 to 1 ms | 15 | 5.64 |
+| over 1 ms | 1 | 2.40 |
+| gaps under 1 ms between them | 776 | 6.56 |
+
+Over the whole frame the SMs are nearly idle: warps active 2.6 % of peak, the FMA pipe about 1 %. The
+asynchronous compute queue is active 94 % of the frame: that is `VICTORY_CARD_AWAKE`'s one group of 64
+threads, as designed.
+
+What it means for 120 frames: the card does about 25 ms of the title's work a frame and 5 of ours. Once the
+submitting thread stops being the wall, that caps the frame near 30 ms [EST], so the card's work must
+shrink about 3.5 times as well. Half of it is in some 77 passes of over 50 us. Next: what limits those
+passes (the shader profiler in the same trace), and our copies off the drawing queue.
+
+Tooling, for the next trace: ngfx must not get `--platform` (Qt takes it as its own option and waits in an
+error box that no one sees); `--allocated-event-buffer-memory-kb` is at most 500,000. ngfx-mcp.exe reads a
+trace over stdio with nothing configured: protocol 2026-07-28, each request's `_meta` carrying the protocol
+version, client capabilities and client info.
+
+### Windows the CPU fills in the card's memory, with resizable BAR on (`[bar-1128]`, A/B 90/91): about +6 %
+
+Resizable BAR is on since the reboot of 22:00: nvidia-smi shows BAR1 at 16,384 MiB (it was 256), and the log
+says `card memory the CPU maps supported=true` (D3D12 GPU upload heaps). `VICTORY_WINDOWS_BAR_MB=4096`
+(existing code, never run on this PC) puts each window outside buffers in one buffer in the card's memory that
+the CPU fills through the bus: no CPU side, nothing to take or send up. Build of 22:10 (f01659b and the
+uncommitted tree), sunroom-fast, Series S, the NVIDIA defaults on.
+
+- Frame: 19.33 fps (51.7 ms, readings 19.2 to 19.6) against 17.68 (56.7 ms, 16.5 to 18.3) in run 90. The same
+  build's other default runs, 89b and 89d, gave 18.58 and 18.17 (readings 17.8 to 18.8). Every reading with
+  the switch is above every default reading; against the three defaults' mean (55.2 ms) the frame is 3.5 ms
+  (6 %) shorter. One pair, not repeated.
+- The submitting thread, mean of eight per-frame lines: copies in the card's memory 10.1 ms against 11.9,
+  flights' writes 2.2 against 2.7; the lists' steps the same (24.6 and 24.8).
+- Sent up a frame: 24.0 MB in 10,534 ranges against 34.2 MB in 18,588. Copies with a card side 3,701 against
+  4,326: about 625 windows are mapped instead.
+- The PC's memory: 26.6 GB private against 30.3; 25.4 GB left to commit against 21.7.
+- The card's idle time behind us is unchanged (22.4 against 22.8 ms a frame): the submitting thread is still
+  the wall.
+- The same kinds and counts of warnings, none about mapped windows. The picture matches run 89b's (run 90's
+  own was hazier, with a square on the hair; that run had the switch off).
+
+Without resizable BAR, `mapped_card_buffer` gives none and the window falls back to the card window
+(`VICTORY_CARD_WINDOWS_MB`). Untested on AMD.
+
+Added to `NVIDIA_DEFAULTS` (read in `shadow.rs` `window_mapped_most` through `switch::or_nvidia`);
+`VICTORY_WINDOWS_BAR_MB=0` turns it off. 98 is the new default's first run.
+
+### Port 1 with resizable BAR (`[barport1-1128]`, 89b/89c/89d): still the card's wall
+
+opus-researcher predicted no change, since the card still reads the view heap from the PC's memory and
+resizable BAR is about the CPU reaching the card's memory, not the reverse. It held. `VICTORY_PORT_CONSTANTS=1`
+gave 7.07 fps (141 ms) against 18.53 and 18.17 for the default on the same build. The card is 88-92 % busy
+(53-55 % for the default) and idle 10-12 ms behind the submitting thread (23.5). The submitting thread is
+lighter with it: refreshes 10.6 ms against 14.4, copies in the card's memory 5.7 against 11.6. The repeat (89e)
+was not run. The title's own heap cannot be a GPU upload heap: it must lie below 4 GiB, is shown at several
+addresses, and the CPU reads it (list-node walks, port 2's heap sync). Our card copy of it could be.
+
+The default with resizable BAR and nothing else changed: 18.53 and 18.17 fps (±3-7 %), against 16.3-18.8 in the
+evening before the reboot. If BAR changed anything here, it was little.
+
+### Sending beside the submitting thread (`[beside-1128]`, 75-78, 83a/83b, 83d-83g): banked
+
+opus-researcher's `VICTORY_SEND_BESIDE=1`: a thread of its own records our lists and the list for copies in the
+card's memory and sends them. It took 6.6-6.9 ms a frame off the submitting thread, with 0.8 ms of waits for it
+and no hang or flicker. But the frame did not move: 17.77/16.65, 17.67/18.80, means 17.72 against 17.73. The
+card's idle behind the submitter barely moved either. Its reading: the submitting thread's other work (refreshes,
+planning, asking) grew by what was taken off it, 14 of our threads asking for the 12 fast logical CPUs.
+`VICTORY_SEND_BESIDE_FAST=0` (the sending thread off the fast cores) gave 18.37 against 16.42 with the sending
+thread on them (83b/83a), then 14.85 and 17.67 against 15.11 and 16.35 for the default (83d-83g): means 16.3
+against 15.7, about +4 %, inside the evening's ±9 % a reading. Off, and kept for later; slice 3 of the split
+(more parallel work on the same cores) is held for the same reason.
+
+### Remembered clean answers (`[memo-1128]`, 83, 86-89): correct, and no faster
+
+`VICTORY_CLEAN_MEMO=2` (the check mode) after opus-researcher's race fix: in all 112 frame lines, 0.0 remembered
+that the full check did not give, and no WARN; 9,200-10,700 of 10,000-11,500 checks a frame were remembered.
+`=1` answered 8,155 a frame from the memo, but refreshes stayed at 14.0-21.9 ms (13.0-16.8 for the default), and
+the frame did not move: 15.7 and 17.0 against 17.3 and 16.68. The checks it removes ran on the wide threads
+beside the ranges that copy; the flush's wall time is the write-watch asking ahead of it (one per flush, under
+`Asking::hold_all`), the ranges that do copy (the 174 MB buffer's), and the waits for the wide threads. Off.
+`VICTORY_ASK_EARLY` (tried in run cpu-2) and `VICTORY_ASK_ONCE` (on by default) already cover "fewer askings".
+
+### Keeping lists' views (`[viewskeep-1128]`, 83c, `VICTORY_AB=30`): no gain
+
+opus-researcher's `VICTORY_LIST_VIEWS_KEEP=1`: a recording thread keeps the buffer views of title buffers from
+one list to the next while no buffer came or went. It works (lists begun with them kept 60-62 a frame, let go 4-8),
+but only about 500 of 12,700 views a frame are taken from an earlier list: 10,100-10,400 are new each time,
+likely views of memory the title hands out fresh for each use. Room phases, off against on: 62.0/62.0,
+62.6/65.3, 52.7/54.3, 53.8/53.1 ms. Off, and dropped.
+
+### Who sets off the guards (`[faultbook-1128]`, 89a, reading only)
+
+The fault book (`VICTORY_FAULT_BOOK`, 3 books of 40 frames in the room), read by opus-researcher's script. Per
+frame about 359 guard faults on the title's threads: 145 in the 174 MB buffer's view heap (13.9 ms of waiting
+and holding), 66 elsewhere in the buffer (0.8 ms), 148 in guarded memory outside the log's regions (7.2 ms). In
+the view heap 99.5 % of the faults are the allocation paths' writers (the allocators' list nodes, the runtime's
+copy, port 2's stores, the inline copy); only 0.8 a frame are other code. The gate for an allocation journal over
+the whole buffer (70 % of faults there, 10 % or less from other code) narrowly fails (59 %, 17 %). A journal
+scoped to the view heap, hooking the three bump-allocator entry stubs, would cover its 13.9 ms:
+`VICTORY_ALLOC_JOURNAL=2` (a check mode first) is being written.
+
+### Touched copies only (`[touched-1128]`, opus-innovator's, 94/95): the thread lighter, the frame not yet
+
+`VICTORY_CARD_TOUCHED=1`: `card_dirty` takes the copies touched since its last call from a list, instead of
+walking all 4,300 about 15 times a frame. Averaged over each run's measuring window (28 and 43 lines): copies in
+the card's memory 10.6 ms against 13.5, the one part the switch cuts. Every other part rose: the lists' steps
+29.3 against 25.9, the write watch 4.8 against 4.4, planning 4.7 against 3.75, the thread 54.3 against 52.3. The
+card idle behind the submitter was 28.5 against 26.8 ms, and the frame 16.6 fps (±9.8 %) against 18.0. The parts
+the switch does not touch rose too, so it reads as a heavier stretch of the scene (sends swing from 9,000 to
+30,000 ranges a frame in every run). The repeat on the build with BAR windows by default (98/99): 18.05 fps
+with the switch against 18.97 (98 is the new default: 2,644 MB of windows in card memory the CPU maps). Two pairs
+against it: off. opus-innovator's next is a cheaper variant (a plain load before the swap, lists per thread).
+
+### Also tried today, no gain
+
+`VICTORY_WIDE_SPIN=50` (16.07 against 16.67), `VICTORY_JOIN_PARTS=16` (14.15 against 14.47). The structure
+builder's late sizes: Neon's Fix 1b v2 (`VICTORY_BVH_SIZES_FENCE=1`, sizes landed in `send_late`) took pages
+with no copy from about 300 to about 100 a frame at 12.02 fps (builder alone 13.63); Fix 1a
+(`VICTORY_BVH_SIZES_TRAP=1`, the size pages trapped) took them to 2.6-10.6 at 13.52, with 200 faults of about
+24 ms. The sun blocks stay with all three: the late sizes are not their cause. Both off.
+
 ## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
 
 Fast sunroom path, 14:18 build, world frames of 500+ draws:

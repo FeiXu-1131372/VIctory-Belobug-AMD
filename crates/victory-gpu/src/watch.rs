@@ -465,7 +465,8 @@ fn noted_sum(first: usize, last: usize) -> u64 {
 
 /// A copy's last "nothing new" ([`clean_memo`]): of title memory
 /// `[from, to)`, the sum of its pages' counters before it was found, the
-/// mark of the aheads then, and whether the asking that stood held the range.
+/// mark of the aheads then, whether the asking that stood held the range,
+/// and the copy's range taken whole it was found with.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clean {
     from: usize,
@@ -473,6 +474,8 @@ pub(crate) struct Clean {
     sum: u64,
     ahead_gen: u64,
     by_ahead: bool,
+    /// The copy's `ranged` the full check was given (`Shadow::ranged`).
+    ranged: u64,
 }
 
 impl Clean {
@@ -480,13 +483,20 @@ impl Clean {
     /// mark, then the sum.
     pub(crate) fn begin(from: usize, to: usize) -> Clean {
         let ahead_gen = AHEAD_GEN.load(std::sync::atomic::Ordering::Acquire);
-        Clean { from, to, sum: noted_sum(from / PAGE, to.div_ceil(PAGE)), ahead_gen, by_ahead: false }
+        Clean { from, to, sum: noted_sum(from / PAGE, to.div_ceil(PAGE)), ahead_gen, by_ahead: false, ranged: 0 }
     }
 
-    /// The full check found nothing new; `by_ahead`: the standing asking
-    /// held the range ([`nothing_new`]).
-    pub(crate) fn found(self, by_ahead: bool) -> Clean {
-        Clean { by_ahead, ..self }
+    /// The full check found nothing new, given `ranged` (the copy's range
+    /// taken whole); `by_ahead`: the standing asking held the range
+    /// ([`nothing_new`]).
+    pub(crate) fn found(self, by_ahead: bool, ranged: u64) -> Clean {
+        Clean { by_ahead, ranged, ..self }
+    }
+
+    /// The range taken whole the answer was found with: `=2` looks again
+    /// with it where the full check, given the copy's of now, says otherwise.
+    pub(crate) fn ranged(&self) -> u64 {
+        self.ranged
     }
 }
 
@@ -499,11 +509,23 @@ impl Clean {
 ///   range's blocks published, or an ahead now that holds it;
 /// - then no note in the remembered range since it was found.
 ///
-/// The copy's `copied` and `ranged` notes are not looked at: an answer that
-/// was true with them stays true while nothing is noted, as what they say
-/// is the copy's (a later `ranged` that no longer holds the range, or a page
-/// taken again at a lower number, only forgets what the copy holds). An ahead
-/// that now holds the remembered range becomes what the answer stands on.
+/// The copy's `copied` and `ranged` notes are not looked at. `copied` only
+/// rises (a page is noted taken at the asking that took it, or a later one).
+/// `ranged` forgets: the copy keeps two ranges taken whole, and a refresh of
+/// another range of it takes the place of one. A range taken whole that the
+/// answer stood on was all in the copy as of that asking, and nothing has
+/// been noted in it since, so the answer stands; the full check, given the
+/// copy's `ranged` of now, may not find that range any more and say
+/// otherwise, for the pages the range holds in part (`copied` never notes
+/// those). `=2` counts these apart ([`MEMO_FORGOT`]). An ahead that now holds
+/// the remembered range becomes what the answer stands on.
+///
+/// The answer is that of a full check made when the counters and what it
+/// stood on are read here. Another thread's asking may note a write, a
+/// guarded block may be written, or the ahead may change, between this and
+/// the full check `=2` makes after it: the two then differ, and this looked
+/// first. `=2` looks again after the full check; if this no longer stands,
+/// they are counted apart ([`MEMO_MOVED`]).
 pub(crate) fn still_clean(memo: &mut Clean, start: usize, end: usize) -> bool {
     use std::sync::atomic::Ordering::Acquire;
     if start < memo.from || end > memo.to {
@@ -534,19 +556,27 @@ pub(crate) fn still_clean(memo: &mut Clean, start: usize, end: usize) -> bool {
 
 /// Since the last frame line ([`clean_memo`]): answers from a remembered
 /// "nothing new", full checks, answers remembered, and (`=2`) remembered
-/// answers the full check did not give.
-static MEMO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// answers the full check did not give: not even given the range taken
+/// whole the answer was found with ([`MEMO_DIFFER`], which must stay 0), or
+/// only given it ([`MEMO_FORGOT`]: the copy forgot that range since, see
+/// [`still_clean`]), or not even then while the remembered answer no longer
+/// stood after the full check ([`MEMO_MOVED`]: what they looked at moved
+/// between the two).
+static MEMO: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 pub(crate) const MEMO_HITS: usize = 0;
 pub(crate) const MEMO_FULL: usize = 1;
 pub(crate) const MEMO_KEPT: usize = 2;
 pub(crate) const MEMO_DIFFER: usize = 3;
+pub(crate) const MEMO_FORGOT: usize = 4;
+pub(crate) const MEMO_MOVED: usize = 5;
 
 pub(crate) fn memo_count(what: usize, n: u64) {
     MEMO[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `=2`: a remembered "nothing new" of `[from, to)` that the full check did
-/// not give; the first few are named.
+/// not give, not even given the range taken whole it was found with, and
+/// that still stood after it; the first few are named.
 pub(crate) fn memo_differs(from: usize, to: usize) {
     memo_count(MEMO_DIFFER, 1);
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -566,12 +596,16 @@ fn clean_memo_line(frames: f64) {
     }
     tracing::info!(
         "copies' remembered \"nothing new\" per frame (VICTORY_CLEAN_MEMO={}): {:.0} answered from it, {:.0} checked in full, \
-         {:.0} remembered; {:.1} remembered that the full check did not give (=2 looks)",
+         {:.0} remembered; {:.1} remembered that the full check did not give (=2 looks; must be 0), and {:.1} that it \
+         gave only with the range taken whole they were found with, which the copy has forgotten since, and {:.1} that \
+         no longer stood after the full check (what they looked at moved between the two)",
         clean_memo(),
         n[MEMO_HITS],
         n[MEMO_FULL],
         n[MEMO_KEPT],
         n[MEMO_DIFFER],
+        n[MEMO_FORGOT],
+        n[MEMO_MOVED],
     );
 }
 
@@ -2731,7 +2765,8 @@ impl Opened {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        SIZE_TRAP_BLOCKS.any(block, block + 1)
+            || self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -3581,6 +3616,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    if is_size_trapped_range(at, len) && !crate::queue::behind::on_submit_thread() {
+        flush_size_trap_for_kernel();
+    }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3966,6 +4004,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    size_trap_forget_range(at, len, false);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3997,6 +4036,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
+    size_trap_forget_range(at, len, true);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -4130,7 +4170,7 @@ pub(crate) fn install() {
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
-                    && came_back(r.ExceptionInformation[1], false) =>
+                    && (on_size_trap_fault(r.ExceptionInformation[1]) || came_back(r.ExceptionInformation[1], false)) =>
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
@@ -4138,6 +4178,9 @@ pub(crate) fn install() {
             };
         }
         let at = r.ExceptionInformation[1];
+        if ours.is_none() && on_size_trap_fault(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         let block = at / BLOCK;
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
@@ -6332,5 +6375,625 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+// ============================================================================
+// Size-query read trap (`VICTORY_BVH_SIZES_TRAP=1`)
+// ============================================================================
+
+/// 64 KiB blocks holding registered 4 KiB structure-size pages. Left alone by
+/// the 64 KiB write-watch guards so `VirtualProtect(..., 65536, PAGE_READONLY)`
+/// never overwrites our 4 KiB `PAGE_NOACCESS` traps.
+static SIZE_TRAP_BLOCKS: Bits = Bits::new();
+
+/// Fast-path flags for lock-free filtering in `on_write`, `host::read_into`,
+/// `put_changed`, and `kernel_writing`.
+static SIZE_TRAP_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SIZE_TRAP_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SIZE_TRAP_MIN_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static SIZE_TRAP_MAX_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Since startup: arms, title faults, proactive disarms, fault wait us, bailouts.
+static SIZE_TRAP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Maximum 4 KiB pages registered for size-query traps (256 KiB cap).
+const SIZE_TRAP_MAX_PAGES: usize = 64;
+
+struct SizeTrapState {
+    known_pages: Vec<usize>,
+    armed_pages: Vec<usize>,
+    armed_gen: u64,
+    pending_before: u64,
+    arming: usize,
+    armed: bool,
+}
+
+static SIZE_TRAP: Mutex<SizeTrapState> = Mutex::new(SizeTrapState {
+    known_pages: Vec::new(),
+    armed_pages: Vec::new(),
+    armed_gen: 0,
+    pending_before: 0,
+    arming: 0,
+    armed: false,
+});
+
+static SIZE_TRAP_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(test)]
+type SizeTrapTestResolver = fn(u64, u64) -> bool;
+
+#[cfg(test)]
+static SIZE_TRAP_TEST_RESOLVER: Mutex<Option<SizeTrapTestResolver>> = Mutex::new(None);
+
+fn size_trap_update_bounds(armed_pages: &[usize]) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if let (Some(&min), Some(&max)) = (armed_pages.first(), armed_pages.last()) {
+        SIZE_TRAP_MIN_PAGE.store(min, Relaxed);
+        SIZE_TRAP_MAX_PAGE.store(max, Relaxed);
+        SIZE_TRAP_ARMED.store(true, Release);
+    } else {
+        SIZE_TRAP_ARMED.store(false, Release);
+        SIZE_TRAP_MIN_PAGE.store(usize::MAX, Relaxed);
+        SIZE_TRAP_MAX_PAGE.store(0, Relaxed);
+    }
+}
+
+fn protect_size_page_noaccess(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: registered committed 4 KiB title size-query page.
+    let ok = unsafe { VirtualProtect((page * KERNEL_PAGE) as *const _, KERNEL_PAGE, PAGE_NOACCESS, &mut old) } != 0;
+    if ok && !matches!(old, PAGE_READWRITE | PAGE_READONLY | PAGE_NOACCESS) {
+        // Not normal data memory; restore what was there.
+        // SAFETY: as above.
+        unsafe { VirtualProtect((page * KERNEL_PAGE) as *const _, KERNEL_PAGE, old, &mut old) };
+        return false;
+    }
+    ok
+}
+
+fn protect_size_page_rw(page: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: 4 KiB page we armed with `PAGE_NOACCESS`.
+    if unsafe { VirtualProtect((page * KERNEL_PAGE) as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) } != 0
+        && !matches!(old, PAGE_NOACCESS | PAGE_READWRITE)
+    {
+        // SAFETY: as above.
+        unsafe { VirtualProtect((page * KERNEL_PAGE) as *const _, KERNEL_PAGE, old, &mut old) };
+    }
+}
+
+/// Registers the 4 KiB page(s) of small size-query buffer `[at, at + len)` for
+/// `VICTORY_BVH_SIZES_TRAP=1` and leaves their 64 KiB block(s) out of write
+/// watching so `watch` never overwrites the 4 KiB trap protection.
+pub(crate) fn register_size_trap_range(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Release;
+    if len == 0 {
+        return;
+    }
+    let first_page = at / KERNEL_PAGE;
+    let last_page = at.saturating_add(len - 1) / KERNEL_PAGE;
+    let first_block = at / BLOCK;
+    let last_block = at.saturating_add(len - 1) / BLOCK;
+    for block in first_block..=last_block {
+        if !SIZE_TRAP_BLOCKS.any(block, block + 1) {
+            let mut blocks = vec![block];
+            blocks.extend(crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK));
+            for b in &blocks {
+                SIZE_TRAP_BLOCKS.set(*b);
+            }
+            let g = guards();
+            for b in blocks {
+                open(&g, b * BLOCK, (b + 1) * BLOCK);
+            }
+        }
+    }
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added_armed = false;
+    for page in first_page..=last_page {
+        if state.known_pages.binary_search(&page).is_ok() {
+            continue;
+        }
+        if state.known_pages.len() >= SIZE_TRAP_MAX_PAGES {
+            static CAPPED: std::sync::Once = std::sync::Once::new();
+            CAPPED.call_once(|| {
+                tracing::warn!(
+                    SIZE_TRAP_MAX_PAGES,
+                    "VICTORY_BVH_SIZES_TRAP=1: reached registered 4 KiB size-page cap"
+                );
+            });
+            break;
+        }
+        let pos = state.known_pages.partition_point(|&p| p < page);
+        state.known_pages.insert(pos, page);
+        if state.armed && protect_size_page_noaccess(page) {
+            let apos = state.armed_pages.partition_point(|&p| p < page);
+            if state.armed_pages.get(apos) != Some(&page) {
+                state.armed_pages.insert(apos, page);
+                added_armed = true;
+            }
+        }
+    }
+    if !state.known_pages.is_empty() {
+        SIZE_TRAP_KNOWN.store(true, Release);
+    }
+    if added_armed {
+        size_trap_update_bounds(&state.armed_pages);
+    }
+}
+
+/// Whether at least one size-query 4 KiB page has been learned.
+#[inline]
+pub(crate) fn has_size_trap_pages() -> bool {
+    SIZE_TRAP_KNOWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether any size-query 4 KiB page is currently armed `PAGE_NOACCESS`.
+#[inline]
+pub(crate) fn size_trap_armed() -> bool {
+    SIZE_TRAP_ARMED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Lock-free range filter: whether `[at, at + len)` may touch an armed
+/// `PAGE_NOACCESS` structure-size page.
+#[inline]
+pub(crate) fn is_size_trapped_range(at: usize, len: usize) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if len == 0 || !SIZE_TRAP_ARMED.load(Acquire) {
+        return false;
+    }
+    let first = at / KERNEL_PAGE;
+    let last = at.saturating_add(len - 1) / KERNEL_PAGE;
+    last >= SIZE_TRAP_MIN_PAGE.load(Relaxed) && first <= SIZE_TRAP_MAX_PAGE.load(Relaxed)
+}
+
+#[inline]
+fn is_size_trapped_page(page: usize) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    SIZE_TRAP_ARMED.load(Acquire)
+        && page >= SIZE_TRAP_MIN_PAGE.load(Relaxed)
+        && page <= SIZE_TRAP_MAX_PAGE.load(Relaxed)
+}
+
+/// RAII guard for the brief window between arming `PAGE_NOACCESS` and
+/// recording the pushed `LANE` entry number in `behind::submit`.
+pub(crate) struct SizeTrapArm {
+    active: bool,
+}
+
+impl SizeTrapArm {
+    /// Publishes `entry_num` as the pending submission boundary and unblocks
+    /// any faulting reader or `sizes_worker`.
+    pub(crate) fn finish(mut self, entry_num: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_before = state.pending_before.max(entry_num.saturating_add(1));
+        state.arming = state.arming.saturating_sub(1);
+        if state.arming == 0 {
+            SIZE_TRAP_READY.notify_all();
+        }
+    }
+}
+
+impl Drop for SizeTrapArm {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+        state.arming = state.arming.saturating_sub(1);
+        if state.arming == 0 {
+            SIZE_TRAP_READY.notify_all();
+        }
+    }
+}
+
+/// Synchronously arms `PAGE_NOACCESS` on every registered size-query 4 KiB
+/// page before pushing the submission to `LANE` (`VICTORY_BVH_SIZES_TRAP=1`).
+pub(crate) fn begin_size_trap_arm() -> SizeTrapArm {
+    install();
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    if state.known_pages.is_empty() {
+        return SizeTrapArm { active: false };
+    }
+    state.armed_gen = state.armed_gen.wrapping_add(1);
+    state.arming += 1;
+    let known = state.known_pages.clone();
+    for page in known {
+        if state.armed_pages.binary_search(&page).is_err() && protect_size_page_noaccess(page) {
+            let pos = state.armed_pages.partition_point(|&p| p < page);
+            state.armed_pages.insert(pos, page);
+        }
+    }
+    state.armed = !state.armed_pages.is_empty();
+    size_trap_update_bounds(&state.armed_pages);
+    SIZE_TRAP_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SizeTrapArm { active: true }
+}
+
+/// Ensures `PAGE_NOACCESS` is armed when a size-query flight actually launches
+/// on the GPU (`Host::send_late`): covers the case where an earlier unrelated
+/// read hit a bailout while the size list stood behind a cross-queue wait.
+pub(crate) fn ensure_size_trap_armed_for_flight() {
+    install();
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    if state.armed || state.known_pages.is_empty() {
+        return;
+    }
+    state.armed_gen = state.armed_gen.wrapping_add(1);
+    let known = state.known_pages.clone();
+    for page in known {
+        if state.armed_pages.binary_search(&page).is_err() && protect_size_page_noaccess(page) {
+            let pos = state.armed_pages.partition_point(|&p| p < page);
+            state.armed_pages.insert(pos, page);
+        }
+    }
+    state.armed = !state.armed_pages.is_empty();
+    size_trap_update_bounds(&state.armed_pages);
+    SIZE_TRAP_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `(armed_gen, pending_before)` once any in-progress arm finishes, or
+/// `None` if no size trap is currently armed.
+pub(crate) fn size_trap_snapshot() -> Option<(u64, u64)> {
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    while state.arming > 0 {
+        state = SIZE_TRAP_READY.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.armed.then_some((state.armed_gen, state.pending_before))
+}
+
+/// Restores `PAGE_READWRITE` on all armed size pages only if no newer size
+/// submission was armed since `expected_gen`. Returns `true` if disarmed.
+pub(crate) fn disarm_size_trap_if_gen(expected_gen: u64) -> bool {
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.armed || state.arming > 0 || state.armed_gen != expected_gen {
+        return false;
+    }
+    for page in state.armed_pages.drain(..) {
+        protect_size_page_rw(page);
+    }
+    state.armed = false;
+    size_trap_update_bounds(&state.armed_pages);
+    true
+}
+
+/// Unconditionally restores `PAGE_READWRITE` on armed size pages (used for
+/// emergency bailout or fallback when no `beside` mapping exists).
+pub(crate) fn disarm_size_trap_now() {
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    for page in state.armed_pages.drain(..) {
+        protect_size_page_rw(page);
+    }
+    state.armed = false;
+    size_trap_update_bounds(&state.armed_pages);
+}
+
+/// Re-arms `PAGE_NOACCESS` after a direct-merge fallback if a newer generation
+/// arrived while temporarily disarmed.
+pub(crate) fn rearm_size_trap_if_newer(expected_gen: u64) {
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    if state.armed_gen == expected_gen || state.known_pages.is_empty() {
+        return;
+    }
+    let known = state.known_pages.clone();
+    for page in known {
+        if state.armed_pages.binary_search(&page).is_err() && protect_size_page_noaccess(page) {
+            let pos = state.armed_pages.partition_point(|&p| p < page);
+            state.armed_pages.insert(pos, page);
+        }
+    }
+    state.armed = !state.armed_pages.is_empty();
+    size_trap_update_bounds(&state.armed_pages);
+}
+
+/// Notes that bytes landed into `[at, at + len)` via `beside` without touching
+/// write-watch guards (used by `VICTORY_BVH_SIZES_TRAP=1`).
+pub(crate) fn note_size_landed(at: usize, len: usize) {
+    let frame = crate::frame::current();
+    let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
+    (first..=last).for_each(|page| LANDED.note(page, frame));
+    for (block, others) in elsewhere(at, len) {
+        let block = block / KERNEL_PAGE;
+        let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
+        for other in others {
+            here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
+        }
+    }
+}
+
+/// Records a proactive disarm by `sizes_worker` (zero title faults).
+pub(crate) fn record_size_trap_proactive() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let proactive = SIZE_TRAP_STATS[2].fetch_add(1, Relaxed) + 1;
+    if proactive.is_power_of_two() || proactive.is_multiple_of(100) {
+        let arms = SIZE_TRAP_STATS[0].load(Relaxed);
+        let faults = SIZE_TRAP_STATS[1].load(Relaxed);
+        let wait_us = SIZE_TRAP_STATS[3].load(Relaxed);
+        let bailouts = SIZE_TRAP_STATS[4].load(Relaxed);
+        tracing::info!(
+            arms,
+            proactive,
+            faults,
+            avg_fault_ms = format_args!("{:.2}", if faults == 0 { 0.0 } else { wait_us as f64 / 1000.0 / faults as f64 }),
+            bailouts,
+            frame = crate::frame::current(),
+            "VICTORY_BVH_SIZES_TRAP=1: proactive size landing disarmed trap before CPU read"
+        );
+    }
+}
+
+/// Flushes an armed size trap before a kernel write into a trapped page.
+fn flush_size_trap_for_kernel() {
+    if let Some((epoch, pending_before)) = size_trap_snapshot()
+        && !crate::queue::behind::land_trapped_sizes(pending_before, epoch)
+    {
+        disarm_size_trap_now();
+    }
+}
+
+/// Forgets any registered/armed size-trap pages in `[at, at + len)` when the
+/// runtime unmaps or the title frees memory.
+fn size_trap_forget_range(at: usize, len: usize, restore_rw: bool) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if !SIZE_TRAP_KNOWN.load(Relaxed) {
+        return;
+    }
+    let end = if len != 0 {
+        at.saturating_add(len)
+    } else {
+        allocation_end(at, at).max(at.saturating_add(KERNEL_PAGE))
+    };
+    if end <= at {
+        return;
+    }
+    let first = at / KERNEL_PAGE;
+    let last = end.div_ceil(KERNEL_PAGE);
+    let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+    let before_known = state.known_pages.len();
+    let mut removed_blocks = Vec::new();
+    state.known_pages.retain(|&p| {
+        let drop_it = (first..last).contains(&p);
+        if drop_it {
+            removed_blocks.push((p * KERNEL_PAGE) / BLOCK);
+        }
+        !drop_it
+    });
+    state.armed_pages.retain(|&p| {
+        let drop_it = (first..last).contains(&p);
+        if drop_it && restore_rw {
+            protect_size_page_rw(p);
+        }
+        !drop_it
+    });
+    state.armed = !state.armed_pages.is_empty();
+    size_trap_update_bounds(&state.armed_pages);
+    if state.known_pages.is_empty() {
+        SIZE_TRAP_KNOWN.store(false, Release);
+    }
+    if state.known_pages.len() != before_known {
+        removed_blocks.sort_unstable();
+        removed_blocks.dedup();
+        for block in removed_blocks {
+            let block_first = (block * BLOCK) / KERNEL_PAGE;
+            let block_last = ((block + 1) * BLOCK) / KERNEL_PAGE;
+            if !state.known_pages.iter().any(|&p| (block_first..block_last).contains(&p)) {
+                SIZE_TRAP_BLOCKS.clear(block);
+            }
+        }
+    }
+}
+
+/// VEH handler hook for `VICTORY_BVH_SIZES_TRAP=1`: when title code reads or
+/// writes a `PAGE_NOACCESS` size-query page, waits for the pending size flight
+/// to finish and land, restores `PAGE_READWRITE`, and returns `true` so the
+/// faulting instruction retries with fresh data.
+fn on_size_trap_fault(at: usize) -> bool {
+    let page = at / KERNEL_PAGE;
+    if !is_size_trapped_page(page) {
+        return false;
+    }
+    if crate::queue::behind::on_submit_thread() {
+        return false;
+    }
+    thread_local! {
+        static IN_SIZE_TRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if IN_SIZE_TRAP.get() {
+        return false;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_SIZE_TRAP.set(false);
+        }
+    }
+    IN_SIZE_TRAP.set(true);
+    let _reset = Reset;
+
+    let started = std::time::Instant::now();
+    let mut waited_any = false;
+    for _ in 0..8 {
+        let snap = {
+            let mut state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+            while state.arming > 0 {
+                state = SIZE_TRAP_READY.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.armed_pages.binary_search(&page).is_err() {
+                drop(state);
+                if waited_any || writable(at) || readable_view(at) {
+                    return true;
+                }
+                return false;
+            }
+            (state.armed_gen, state.pending_before)
+        };
+        waited_any = true;
+        let (epoch, pending_before) = snap;
+        #[cfg(test)]
+        let resolved = {
+            let hook = *SIZE_TRAP_TEST_RESOLVER.lock().unwrap_or_else(|e| e.into_inner());
+            match hook {
+                Some(f) => f(pending_before, epoch),
+                None => crate::queue::behind::land_trapped_sizes(pending_before, epoch),
+            }
+        };
+        #[cfg(not(test))]
+        let resolved = crate::queue::behind::land_trapped_sizes(pending_before, epoch);
+        if !resolved {
+            SIZE_TRAP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            disarm_size_trap_now();
+            break;
+        }
+        let still_armed = {
+            let state = SIZE_TRAP.lock().unwrap_or_else(|e| e.into_inner());
+            state.armed_pages.binary_search(&page).is_ok()
+        };
+        if !still_armed {
+            break;
+        }
+    }
+    if waited_any {
+        use std::sync::atomic::Ordering::Relaxed;
+        let wait_us = started.elapsed().as_micros() as u64;
+        let faults = SIZE_TRAP_STATS[1].fetch_add(1, Relaxed) + 1;
+        let total_us = SIZE_TRAP_STATS[3].fetch_add(wait_us, Relaxed) + wait_us;
+        if faults.is_power_of_two() || faults.is_multiple_of(100) {
+            let arms = SIZE_TRAP_STATS[0].load(Relaxed);
+            let proactive = SIZE_TRAP_STATS[2].load(Relaxed);
+            let bailouts = SIZE_TRAP_STATS[4].load(Relaxed);
+            tracing::info!(
+                arms,
+                faults,
+                proactive,
+                fault_ms = format_args!("{:.2}", wait_us as f64 / 1000.0),
+                avg_fault_ms = format_args!("{:.2}", total_us as f64 / 1000.0 / faults as f64),
+                bailouts,
+                frame = crate::frame::current(),
+                "VICTORY_BVH_SIZES_TRAP=1: CPU read trapped and landed structure sizes"
+            );
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod size_trap_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static TEST_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static TEST_RESOLVE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+    struct TestPage(usize, usize);
+    impl Drop for TestPage {
+        fn drop(&mut self) {
+            *SIZE_TRAP_TEST_RESOLVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            size_trap_forget_range(self.0, self.1, true);
+            // SAFETY: allocated with `VirtualAlloc`.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    fn test_resolver(_pending_before: u64, epoch: u64) -> bool {
+        TEST_RESOLVE_CALLS.fetch_add(1, SeqCst);
+        let addr = TEST_PAGE.load(SeqCst);
+        // Simulate landing fresh GPU bytes and disarming `PAGE_NOACCESS`.
+        assert!(disarm_size_trap_if_gen(epoch));
+        // SAFETY: test page is now `PAGE_READWRITE`.
+        unsafe { (addr as *mut u32).write_volatile(0x3333_4444) };
+        true
+    }
+
+    /// A real Windows `PAGE_NOACCESS` read fault on a registered 4 KiB size
+    /// page enters `watch::on_write`, resolves the pending size flight, writes
+    /// fresh bytes, restores `PAGE_READWRITE`, and resumes with the new value.
+    #[test]
+    fn size_trap_read_fault_waits_lands_and_resumes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: fresh 4 KiB page owned by this test.
+        let addr = unsafe { VirtualAlloc(std::ptr::null(), KERNEL_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(addr, 0);
+        let _page = TestPage(addr, KERNEL_PAGE);
+        // SAFETY: writable page just allocated.
+        unsafe { (addr as *mut u32).write_volatile(0x1111_2222) };
+
+        TEST_PAGE.store(addr, SeqCst);
+        TEST_RESOLVE_CALLS.store(0, SeqCst);
+        *SIZE_TRAP_TEST_RESOLVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(test_resolver);
+
+        register_size_trap_range(addr, 128);
+        assert!(has_size_trap_pages());
+        let arm = begin_size_trap_arm();
+        arm.finish(42);
+        assert!(size_trap_armed());
+        assert!(is_size_trapped_range(addr, 4));
+
+        // Reading `addr` triggers a real Windows ACCESS_VIOLATION (READ) that
+        // `on_write` -> `on_size_trap_fault` resolves before retrying.
+        // SAFETY: handled by our VEH trap, which lands 0x3333_4444 and restores RW.
+        let got = unsafe { (addr as *const u32).read_volatile() };
+        assert_eq!(got, 0x3333_4444);
+        assert_eq!(TEST_RESOLVE_CALLS.load(SeqCst), 1);
+        assert!(!size_trap_armed());
+    }
+
+    /// Disarming with an older generation leaves `PAGE_NOACCESS` armed when a
+    /// newer size-query submission has already been armed.
+    #[test]
+    fn size_trap_generation_prevents_stale_disarm() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: fresh 4 KiB page owned by this test.
+        let addr = unsafe { VirtualAlloc(std::ptr::null(), KERNEL_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(addr, 0);
+        let _page = TestPage(addr, KERNEL_PAGE);
+
+        register_size_trap_range(addr, 64);
+        let arm1 = begin_size_trap_arm();
+        arm1.finish(10);
+        let (gen1, _) = size_trap_snapshot().unwrap();
+
+        let arm2 = begin_size_trap_arm();
+        arm2.finish(11);
+        let (gen2, _) = size_trap_snapshot().unwrap();
+        assert_ne!(gen1, gen2);
+
+        assert!(!disarm_size_trap_if_gen(gen1), "older generation must not disarm newer flight");
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: valid out pointer.
+        assert_ne!(unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert_eq!(info.Protect, PAGE_NOACCESS);
+
+        assert!(disarm_size_trap_if_gen(gen2), "current generation disarms cleanly");
+        assert_ne!(unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert_eq!(info.Protect, PAGE_READWRITE);
+        assert!(!size_trap_armed());
+    }
+
+    /// A 64 KiB block holding a registered 4 KiB size page is left alone by
+    /// write-watch guards so 64 KiB `PAGE_READONLY` never clobbers `PAGE_NOACCESS`.
+    #[test]
+    fn size_trap_blocks_are_left_alone_by_write_watch() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: fresh 64 KiB block owned by this test.
+        let addr = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(addr, 0);
+        let _page = TestPage(addr, BLOCK);
+        let block = addr / BLOCK;
+        register_size_trap_range(addr + KERNEL_PAGE * 13, 128);
+        assert!(guards().left_alone(block));
+        size_trap_forget_range(addr, BLOCK, true);
+        assert!(!guards().left_alone(block));
     }
 }

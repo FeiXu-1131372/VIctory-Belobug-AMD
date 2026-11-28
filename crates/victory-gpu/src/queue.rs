@@ -8,7 +8,7 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
-mod behind;
+pub(crate) mod behind;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -162,9 +162,15 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
-        if crate::memory::sizes_fence() {
-            host.land_sizes_now();
+        let trap_sizes = crate::memory::sizes_trap()
+            && crate::watch::has_size_trap_pages()
+            && order.iter().any(|&i| crate::memory::list_asks_sizes(taken[i].host()));
+        if trap_sizes {
+            let arm = crate::watch::begin_size_trap_arm();
+            host.execute_late(taken, order);
+            arm.finish(0);
+        } else {
+            host.execute_late(taken, order);
         }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]

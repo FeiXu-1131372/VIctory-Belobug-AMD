@@ -375,7 +375,7 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            let made = if sizes_fence() {
+            let made = if sizes_early() {
                 crate::shadow::by_address_shared(start, PAGE)
             } else {
                 crate::shadow::by_address(start, PAGE)
@@ -772,11 +772,14 @@ impl Memory {
     }
 
     /// Notes the small title buffer `[start, start + len)` written by a size
-    /// query so the submitting thread can land it directly once the flight's
-    /// GPU fence completes (`VICTORY_BVH_SIZES_FENCE=1`).
+    /// query so it can be landed directly once the flight's GPU fence
+    /// completes (`VICTORY_BVH_SIZES_FENCE=1` or `VICTORY_BVH_SIZES_TRAP=1`).
     fn record_size_target(&mut self, list: &HostList, start: u64, len: u64) {
         if list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize) {
             self.small(list, start, len);
+        }
+        if sizes_trap() {
+            crate::watch::register_size_trap_range(start as usize, len as usize);
         }
         let mut at = start;
         while at < start + len {
@@ -788,7 +791,7 @@ impl Memory {
                     SHADOWED.call_once(|| {
                         tracing::warn!(
                             page = format_args!("{:#x}", page * PAGE),
-                            "VICTORY_BVH_SIZES_FENCE=1: a size-query page is mapped in an arena instead of a window"
+                            "early BVH size landing: a size-query page is mapped in an arena instead of a window"
                         );
                     });
                 } else {
@@ -878,13 +881,40 @@ fn sizes_wait() -> bool {
 }
 
 /// Whether a submission that asks for structure sizes uses a non-carded
-/// shared window and waits on its own flight's GPU fence at
-/// `ExecuteCommandLists` before returning, merging only the small size buffer
+/// shared window and waits on its own flight's GPU fence in `Host::send_late`
+/// (after all cross-queue `Wait`/`Value` dependencies are met and before any
+/// subsequent fence signal or `Present`), merging only the small size buffer
 /// directly into title memory (`VICTORY_BVH_SIZES_FENCE=1`; off by default).
-/// Does not stall `victory-submit` or wait for `relay_worker`'s carded merges.
+/// Avoids `self.settle` and `relay_worker`'s carded compare+fetch latency.
 pub(crate) fn sizes_fence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_FENCE").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submission that asks for structure sizes uses a non-carded
+/// shared window and arms `PAGE_NOACCESS` on the size buffer's 4 KiB pages at
+/// `ExecuteCommandLists` instead of blocking there, landing on the first CPU
+/// access (VEH) or proactively when the GPU fence completes
+/// (`VICTORY_BVH_SIZES_TRAP=1`; off by default). Superseded by
+/// `VICTORY_BVH_SIZES_FENCE=1` if both are set.
+pub(crate) fn sizes_trap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let trap = std::env::var_os("VICTORY_BVH_SIZES_TRAP").is_some_and(|v| v == "1");
+        if trap && sizes_fence() {
+            tracing::warn!(
+                "VICTORY_BVH_SIZES_FENCE=1 and VICTORY_BVH_SIZES_TRAP=1 are both set; VICTORY_BVH_SIZES_FENCE=1 takes precedence"
+            );
+            return false;
+        }
+        trap
+    })
+}
+
+/// Whether either early structure-size landing mode is enabled
+/// (`VICTORY_BVH_SIZES_FENCE=1` or `VICTORY_BVH_SIZES_TRAP=1`).
+pub(crate) fn sizes_early() -> bool {
+    sizes_fence() || sizes_trap()
 }
 
 /// Whether `list` asks the builder for structure sizes.
@@ -996,9 +1026,9 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && (sizes_wait() || sizes_fence()) && asks_size(written, constants, threads) {
+    if builds && (sizes_wait() || sizes_early()) && asks_size(written, constants, threads) {
         list.first_use(SIZES);
-        if sizes_fence()
+        if sizes_early()
             && use_ == (Use::Builds { back: true })
             && let Some(&at) = written.first()
             && let Some((start, len)) = crate::shadow::in_buffer(at, 1)

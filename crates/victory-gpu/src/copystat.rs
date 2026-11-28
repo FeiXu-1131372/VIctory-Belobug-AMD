@@ -916,7 +916,8 @@ fn log_memory() {
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
-         outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
+         outside buffers {:.0} MB ({:.0} MB of them in card memory the CPU maps, \
+         VICTORY_WINDOWS_BAR_MB); snapshot buffers kept: {} reserving {:.0} MB; staging of \
          textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
          {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
          {:.0} MB, {} card buffers {:.0} MB",
@@ -928,6 +929,7 @@ fn log_memory() {
         mb(copies[1]),
         copies[2],
         mb(copies[3]),
+        mb(copies[6]),
         copies[4],
         mb(copies[5]),
         staged[0],

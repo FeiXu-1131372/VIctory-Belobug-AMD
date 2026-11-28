@@ -336,4 +336,18 @@ impl Own {
     pub(super) fn memory(self) -> Memory {
         self.memory
     }
+
+    /// With `crate::host::beside` (`VICTORY_SEND_BESIDE`): the memory, kept
+    /// with the plan until the submission has run (as [`Own::memory`]), and
+    /// the sends, for the thread beside to record. Those read the memory
+    /// through a second handle of its buffer, which is dropped once they
+    /// are recorded and never given back.
+    pub(super) fn lend(self) -> (Memory, Own) {
+        let lent = Memory {
+            buffer: self.memory.buffer.clone(),
+            data: self.memory.data,
+            size: self.memory.size,
+        };
+        (self.memory, Own { memory: lent, copies: self.copies, used: self.used })
+    }
 }

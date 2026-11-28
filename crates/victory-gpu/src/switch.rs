@@ -70,8 +70,13 @@ pub(crate) fn nvidia_card() -> bool {
 /// more in write-watched memory; read in victory-hle's xmem) joined after two
 /// A/B pairs, both in its favour: 15.7 against 14.4 fps, the 20 MB buffer's
 /// whole copies (6 ms and 42 MB a frame) and its 21 MB a frame sent up gone.
+/// `VICTORY_WINDOWS_BAR_MB=4096` (windows in card memory the CPU maps and
+/// fills, `D3D12_HEAP_TYPE_GPU_UPLOAD`) joined after one A/B pair with
+/// resizable BAR on: 19.3 against 17.7 fps, the copies in the card's memory
+/// about 2 ms less a frame. Without resizable BAR the driver offers no such
+/// memory and the windows go to the card as before.
 #[cfg(windows)]
-pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 7] = [
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 8] = [
     ("VICTORY_CARD_WINDOWS_MB", "4096"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
@@ -79,6 +84,7 @@ pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 7] = [
     ("VICTORY_PORT_JOURNAL", "1"),
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_RESOURCE_WATCH", "1"),
+    ("VICTORY_WINDOWS_BAR_MB", "4096"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and

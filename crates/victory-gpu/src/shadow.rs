@@ -131,6 +131,9 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// With [`card_touched_list`]: the copy itself, put on [`CARD_TOUCHED`]
+    /// when `touched` is set ([`card_listed`]).
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -327,6 +330,65 @@ pub(crate) fn card_room_kept() -> u64 {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `VICTORY_CARD_TOUCHED=1`: [`card_dirty`] takes only the copies in the
+/// card's memory that were touched since it last asked, from a list that
+/// [`Shadow::card_changed_runs`] adds a copy to when its `touched` goes from
+/// false to true, instead of walking every copy. Run 84-bc-prof (NVIDIA,
+/// sunroom-fast): 4,358 copies walked 15.2 times a frame, 4.0 ms a frame on
+/// the submitting thread ("copies in the card's memory: what changed"), of
+/// it nine tenths in the walk itself (each copy's counts, its card side and
+/// its flag, one cache line apiece), to find the few dozen that changed.
+/// Unset or anything else: the walk, as before. Off by default until
+/// measured; shared code, not tried on AMD.
+fn card_touched_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
+}
+
+/// With [`card_touched_list`]: the copies whose `touched` was set since
+/// [`card_dirty`] last took this list. A copy may be on it twice, or be on it
+/// and have nothing to take: the flag, swapped under the copy's own lock,
+/// decides.
+static CARD_TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// A copy in the card's memory joins [`CARDED`]; with
+/// [`card_touched_list`] it also knows itself, to go on [`CARD_TOUCHED`].
+fn card_listed(shadow: &Arc<Shadow>) {
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    if card_touched_list() {
+        card_knows(shadow);
+    }
+}
+
+/// [`card_listed`]: the copy's card side knows the copy.
+fn card_knows(shadow: &Arc<Shadow>) {
+    if let Some(card) = &shadow.card {
+        let _ = card.me.set(Arc::downgrade(shadow));
+        // Touched before it knew itself (the fence pairs with the one in
+        // `card_touch`).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if card.touched.load(Ordering::Acquire) {
+            CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+        }
+    }
+}
+
+/// Something was put into the card side's `dirty` (its lock held): the flag
+/// up, and with `listed` ([`card_touched_list`]) the copy on
+/// [`CARD_TOUCHED`] if the flag was down.
+fn card_touch(card: &Card, listed: bool) {
+    if !listed {
+        card.touched.store(true, Ordering::Release);
+    } else if !card.touched.swap(true, Ordering::AcqRel) {
+        // (With `card_knows`' fence: if this finds no `me`, that finds the
+        // flag up and lists the copy.)
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(me) = card.me.get() {
+            CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+    }
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -580,7 +642,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        crate::switch::or_nvidia("VICTORY_WINDOWS_BAR_MB").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
     })
 }
 
@@ -704,6 +766,9 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if card_touched_list() {
+        return card_dirty_listed(sent_as);
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -711,27 +776,93 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default();
+        let ranges = card_taken(&shadow, sent_as, fetched);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
         true
     });
     out
+}
+
+/// [`card_dirty`] of one copy: its changed offsets if it was touched, taken.
+fn card_taken(shadow: &Shadow, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
+    shadow
+        .card
+        .as_ref()
+        .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+        .map(|c| {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = joined(std::mem::take(&mut *dirty));
+            if relay() {
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.forget(fetched);
+                sent.note_joined(sent_as, ranges.clone());
+            }
+            ranges
+        })
+        .unwrap_or_default()
+}
+
+/// [`card_dirty`] with [`card_touched_list`]: the copies on [`CARD_TOUCHED`]
+/// only, in the order of the walk (the order the copies were made in).
+fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let touched = std::mem::take(&mut *CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+    for shadow in touched.iter().filter_map(std::sync::Weak::upgrade) {
+        // (Twice on the list: the second finds the flag down.)
+        let ranges = card_taken(&shadow, sent_as, fetched);
+        if !ranges.is_empty() {
+            out.push((shadow, ranges));
+        }
+    }
+    out.sort_unstable_by_key(|(shadow, _)| shadow.id);
+    // Copies let go leave the list of all now and then, as the walk let
+    // them go each time.
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| weak.strong_count() > 0);
+    }
+    out
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::{Shadow, card_dirty_listed, card_knows, card_touch};
+    use std::sync::Arc;
+
+    /// `VICTORY_CARD_TOUCHED`: what is taken is what the walk takes, the
+    /// copies touched since the last asking with their offsets joined, each
+    /// copy once, in the order the copies were made; one touched before it
+    /// knew itself is taken too.
+    #[test]
+    fn only_touched_copies_are_taken() {
+        let mut sides = [vec![0u8; 1 << 16], vec![0u8; 1 << 16]];
+        let a = Shadow::unbacked(0x7000_0000, sides[0].as_mut_ptr(), 1 << 16, true);
+        let b = Shadow::unbacked(0x7100_0000, sides[1].as_mut_ptr(), 1 << 16, true);
+        let touch = |shadow: &Shadow, ranges: &[(usize, usize)]| {
+            let card = shadow.card.as_ref().unwrap();
+            let mut dirty = card.dirty.lock().unwrap();
+            dirty.extend_from_slice(ranges);
+            card_touch(card, true);
+        };
+        let ours = |out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>| -> Vec<(u64, Vec<(usize, usize)>)> {
+            out.into_iter().filter(|(s, _)| Arc::ptr_eq(s, &a) || Arc::ptr_eq(s, &b)).map(|(s, r)| (s.id, r)).collect()
+        };
+        touch(&b, &[(64, 128)]);
+        card_knows(&a);
+        card_knows(&b);
+        touch(&a, &[(0, 16), (16, 32), (100, 120)]);
+        // The flag is up already: not on the list twice.
+        touch(&a, &[(200, 300)]);
+        assert_eq!(ours(card_dirty_listed(1)), vec![(a.id, vec![(0, 32), (100, 120), (200, 300)]), (b.id, vec![(64, 128)])]);
+        assert_eq!(ours(card_dirty_listed(2)), vec![]);
+        // Touched b first, then a: taken in the order they were made.
+        touch(&b, &[(8, 9)]);
+        touch(&a, &[(4, 5)]);
+        assert_eq!(ours(card_dirty_listed(3)), vec![(a.id, vec![(4, 5)]), (b.id, vec![(8, 9)])]);
+    }
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -2377,7 +2508,20 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    if crate::watch::is_size_trapped_range(at, title.len()) {
+        let _reading = crate::watch::title_memory_reading();
+        if let Some(beside) = crate::inplace::beside(at, merged.len()) {
+            crate::watch::note_size_landed(at, title.len());
+            return put_changed_raw(beside, title, merged);
+        }
+    }
     crate::watch::landing(at, title.len());
+    put_changed_raw(at, title, merged)
+}
+
+/// [`put_changed`] without touching write-watch guards (used directly on a
+/// `beside` alias mapping or after [`crate::watch::landing`]).
+fn put_changed_raw(at: usize, title: &[u8], merged: &[u8]) -> usize {
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
@@ -3143,10 +3287,11 @@ pub(crate) fn let_go_idle() {
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
-/// windows of memory outside buffers and their bytes, and the snapshot
-/// buffers kept for reuse and the bytes they reserve.
+/// windows of memory outside buffers and their bytes, the snapshot buffers
+/// kept for reuse and the bytes they reserve, and the bytes of windows in
+/// card memory the CPU maps ([`window_mapped_for`]).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn memory() -> [u64; 6] {
+pub(crate) fn memory() -> [u64; 7] {
     let (windows, window_bytes) = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
@@ -3169,6 +3314,7 @@ pub(crate) fn memory() -> [u64; 6] {
         window_bytes,
         kept,
         kept_bytes,
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
     ]
 }
 
@@ -3226,6 +3372,12 @@ impl Shadow {
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+    }
+
+    /// A window of title memory outside buffers (let go once idle and held
+    /// by nobody), not a title buffer's copy.
+    pub(crate) fn outside_buffers(&self) -> bool {
+        self.window
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3642,6 +3794,59 @@ impl Shadow {
         }
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         self.relay_merge(from, to - from, now, title)
+    }
+
+    /// As [`Shadow::relay_merge_range`], reading and writing title memory
+    /// through our own `beside` alias mapping while the title's virtual
+    /// address remains `PAGE_NOACCESS` (`VICTORY_BVH_SIZES_TRAP=1`). Returns
+    /// `None` if no `beside` mapping exists so the caller can fall back to
+    /// direct landing.
+    pub(crate) fn relay_merge_range_beside(
+        &self,
+        address: usize,
+        len: usize,
+        now: &mut Vec<u8>,
+        title: &mut Vec<u8>,
+    ) -> Option<usize> {
+        let (from, to) = self.inside(address, len);
+        let n = to.saturating_sub(from);
+        if self.card.is_some() || n == 0 || from + n > self.len as usize {
+            return Some(0);
+        }
+        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(before) = snapshot.as_mut() else {
+            return Some(0);
+        };
+        now.clear();
+        now.reserve(n);
+        // SAFETY: inside the copy's mapping (checked above).
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.add(from), now.as_mut_ptr(), n);
+            now.set_len(n);
+        }
+        // SAFETY: the snapshot holds the copy's length, and we hold both
+        // `merging.write()` and `before.lock()`.
+        let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(from), n) };
+        let Some(first) = first_difference(now, held) else {
+            return Some(0);
+        };
+        let last = last_difference(now, held).unwrap_or(first);
+        let (target_at, target_len) = (self.start as usize + from + first, last + 1 - first);
+        let (now, held) = (&now[first..=last], &mut held[first..=last]);
+        let _reading = crate::watch::title_memory_reading();
+        let beside = crate::inplace::beside(target_at, target_len)?;
+        title.clear();
+        title.resize(target_len, 0);
+        if !crate::host::read_direct(beside as *const u8, title) {
+            return None;
+        }
+        let was = title.clone();
+        if !merge_piece(now, held, title) {
+            return Some(0);
+        }
+        crate::watch::note_size_landed(target_at, target_len);
+        Some(put_changed_raw(beside, &was, title))
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -4139,9 +4344,15 @@ impl Shadow {
         // `=2` the full check is made all the same, and gives the answer.)
         let memo = crate::watch::clean_memo();
         let mut remembered = false;
+        // (`=2`: the remembered answer, to look at again after the full
+        // check, and the range taken whole it was found with.)
+        let mut was = None;
         if memo != 0 {
             let mut clean = self.clean.lock().unwrap_or_else(|e| e.into_inner());
             remembered = clean.as_mut().is_some_and(|c| crate::watch::still_clean(c, from, to));
+            if remembered && memo == 2 {
+                was = *clean;
+            }
             if remembered && memo == 1 {
                 crate::watch::memo_count(crate::watch::MEMO_HITS, 1);
                 #[cfg(feature = "diagnostics")]
@@ -4155,17 +4366,35 @@ impl Shadow {
         }
         let begun = (memo != 0).then(|| crate::watch::Clean::begin(from, to));
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let by = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let ranged = self.ranged(from, to);
+        let by = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
+        // `=2`, where the two differ: whether the full check gives the
+        // remembered answer with the range taken whole it was found with,
+        // which the copy has forgotten since (`crate::watch::still_clean`).
+        let was_ranged = was.as_ref().map_or(0, crate::watch::Clean::ranged);
+        let forgot = remembered
+            && by.is_none()
+            && was_ranged > ranged
+            && crate::watch::nothing_new(from, to, start / PAGE, &copied, was_ranged).is_some();
         drop(copied);
         let same = by.is_some();
         if let Some(begun) = begun {
             crate::watch::memo_count(crate::watch::MEMO_FULL, 1);
-            if remembered && !same {
-                crate::watch::memo_differs(from, to);
+            if forgot {
+                crate::watch::memo_count(crate::watch::MEMO_FORGOT, 1);
+            } else if remembered && !same {
+                // Only if the remembered answer still stands now, after the
+                // full check: else what they looked at moved between the two
+                // (`crate::watch::still_clean`).
+                if was.as_mut().is_some_and(|c| crate::watch::still_clean(c, from, to)) {
+                    crate::watch::memo_differs(from, to);
+                } else {
+                    crate::watch::memo_count(crate::watch::MEMO_MOVED, 1);
+                }
             }
             if let Some(by_ahead) = by {
                 crate::watch::memo_count(crate::watch::MEMO_KEPT, 1);
-                *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = Some(begun.found(by_ahead));
+                *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = Some(begun.found(by_ahead, ranged));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4563,7 +4792,7 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        card_touch(card, card_touched_list());
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4860,6 +5089,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -5016,6 +5246,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5200,6 +5431,15 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// The count of [`BUFFERS`]'s changes (a buffer came, went or got its copy).
+/// While it stays, [`find`] gives a range inside a title buffer the same
+/// copy, which what [`FOUND`] remembers stands on too. For the views a
+/// thread keeps from one list to the next (`VICTORY_LIST_VIEWS_KEEP`,
+/// `crate::descriptor::host`).
+pub(crate) fn buffers_changed() -> u64 {
+    BUFFERS_CHANGED.load(Ordering::SeqCst)
+}
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
@@ -5437,6 +5677,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5462,7 +5703,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            card_listed(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5674,10 +5915,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    card_listed(&shadow);
     Some(shadow)
 }
 
@@ -5778,6 +6020,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -5796,7 +6039,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        card_listed(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());

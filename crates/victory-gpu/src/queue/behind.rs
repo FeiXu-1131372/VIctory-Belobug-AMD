@@ -66,6 +66,8 @@ pub(super) trait Work: Send {
     fn asks_sizes(&self) -> Option<bool> {
         Some(false)
     }
+    /// Called on the worker thread right after a size-flagged entry finishes.
+    fn on_sizes_done() {}
     /// Whether it stands for other work, which takes its place in the line
     /// once it is free to go ([`Work::unfold`]).
     fn folded(&self) -> bool {
@@ -271,6 +273,7 @@ impl<W: Work> Lane<W> {
     /// sizes has been sent to the host. Returns `false` if the line is idle
     /// and `still_busy()` is false (a CPU-met wait stands ahead of it, so
     /// waiting further would deadlock).
+    #[allow(dead_code)]
     pub(super) fn wait_sizes(&self, before: u64, still_busy: impl Fn() -> bool) -> bool {
         let mut probed: Option<u64> = None;
         loop {
@@ -330,6 +333,17 @@ impl<W: Work> Lane<W> {
                 .unwrap_or_else(|e| e.into_inner());
             drop(back);
         }
+    }
+
+    /// Whether no queued or running entry before `before` may ask for
+    /// structure sizes (non-blocking).
+    pub(super) fn has_no_pending_sizes(&self, before: u64) -> bool {
+        let state = self.lock();
+        state.running_sizes.is_none_or(|n| n >= before)
+            && !state
+                .items
+                .iter()
+                .any(|e| e.number < before && e.what.asks_sizes() != Some(false))
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
@@ -520,6 +534,7 @@ impl<W: Work> Lane<W> {
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
+        let ran_sizes = sizes_num.is_some();
         {
             let mut state = self.lock();
             state.running = None;
@@ -528,6 +543,9 @@ impl<W: Work> Lane<W> {
             state.runs -= runs;
         }
         self.moved.notify_all();
+        if ran_sizes {
+            W::on_sizes_done();
+        }
         true
     }
 }
@@ -657,6 +675,12 @@ impl Work for Job {
                 Some(order.iter().any(|&i| crate::memory::list_asks_sizes(lists[i].host())))
             }
             _ => Some(false),
+        }
+    }
+
+    fn on_sizes_done() {
+        if crate::memory::sizes_trap() && crate::watch::size_trap_armed() {
+            crate::host::notify_sizes_worker();
         }
     }
 
@@ -930,59 +954,91 @@ pub(super) fn drain() {
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
 
+/// Whether the calling thread is `victory-submit`.
+pub(crate) fn on_submit_thread() -> bool {
+    OURS.get()
+}
+
+/// Whether no submission before `before` in `LANE` still asks for structure
+/// sizes (non-blocking, called by `sizes_worker` under
+/// `VICTORY_BVH_SIZES_TRAP=1`).
+pub(crate) fn has_no_pending_sizes(before: u64) -> bool {
+    LANE.has_no_pending_sizes(before)
+}
+
+/// Called from the VEH read/write trap handler (`VICTORY_BVH_SIZES_TRAP=1`):
+/// waits until all size-query submissions before `pending_before` have been
+/// sent to the host, lands their results, and disarms `PAGE_NOACCESS` if
+/// `epoch` is still current. Returns `false` if an unmet CPU wait stood ahead
+/// of the submission (caller disarms to avoid deadlock).
+pub(crate) fn land_trapped_sizes(pending_before: u64, epoch: u64) -> bool {
+    if LANE.wait_sizes(pending_before, crate::host::flights_in_air) {
+        if let Some(host) = crate::host::host() {
+            host.land_sizes_for_trap(Some((epoch, pending_before)), true);
+        } else {
+            crate::watch::disarm_size_trap_if_gen(epoch);
+        }
+        true
+    } else {
+        static STUCK: std::sync::Once = std::sync::Once::new();
+        STUCK.call_once(|| {
+            tracing::warn!(
+                "VICTORY_BVH_SIZES_TRAP=1: trapped size-query submission stood at an unmet CPU wait; disarming to avoid deadlock"
+            );
+        });
+        false
+    }
+}
+
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    let trap_mode = crate::memory::sizes_trap();
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
         }
-        let may_sizes = crate::memory::sizes_fence() && recordings.iter().any(|r| r.may_ask_sizes());
+        let may_sizes = trap_mode && recordings.iter().any(|r| r.may_ask_sizes());
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        let entry_num = LANE.push(queue, [Job::Lists(queue, recordings.clone())]);
-        room(before + 1);
         if may_sizes {
-            let _waiting = crate::timeline::span("a submission waits for structure sizes");
-            recordings.iter().for_each(|r| r.wait());
-            if recordings.iter().any(|r| r.asks_sizes()) {
-                wait_and_land_sizes(entry_num);
+            if !crate::watch::has_size_trap_pages() {
+                // First-ever size query of the run: wait only for thin-list
+                // translation so `Memory::record_size_target` learns the 4 KiB
+                // size page(s), never blocking on `LANE` (the list may wait
+                // on a later submission from this thread).
+                recordings.iter().for_each(|r| r.wait());
+            }
+            if crate::watch::has_size_trap_pages() {
+                let arm = crate::watch::begin_size_trap_arm();
+                let entry_num = LANE.push(queue, [Job::Lists(queue, recordings)]);
+                arm.finish(entry_num);
+                room(before + 1);
+                return;
             }
         }
+        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        room(before + 1);
         return;
     }
     let jobs = jobs_of(this, lists);
-    let has_sizes = crate::memory::sizes_fence() && jobs.iter().any(|j| j.asks_sizes() == Some(true));
+    let has_sizes = trap_mode && jobs.iter().any(|j| j.asks_sizes() == Some(true));
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
-    let entry_num = LANE.push(queue, jobs);
+    if has_sizes && crate::watch::has_size_trap_pages() {
+        let arm = crate::watch::begin_size_trap_arm();
+        let entry_num = LANE.push(queue, jobs);
+        arm.finish(entry_num);
+        room(before + runs);
+        return;
+    }
+    LANE.push(queue, jobs);
     room(before + runs);
-    if has_sizes {
-        let _waiting = crate::timeline::span("a submission waits for structure sizes");
-        wait_and_land_sizes(entry_num);
-    }
-}
-
-/// Waits until the size-query submission at `entry_num` has been sent to the
-/// host and landed from its own GPU fence (`VICTORY_BVH_SIZES_FENCE=1`).
-fn wait_and_land_sizes(entry_num: u64) {
-    if LANE.wait_sizes(entry_num + 1, crate::host::flights_in_air) {
-        if let Some(host) = crate::host::host() {
-            host.land_sizes_now();
-        }
-    } else {
-        static STUCK: std::sync::Once = std::sync::Once::new();
-        STUCK.call_once(|| {
-            tracing::warn!(
-                "VICTORY_BVH_SIZES_FENCE=1: size-query submission stood at an unmet CPU wait; skipped wait to avoid deadlock"
-            );
-        });
-    }
 }
 
 /// Waits for room in the line, with `queued` submissions in it.

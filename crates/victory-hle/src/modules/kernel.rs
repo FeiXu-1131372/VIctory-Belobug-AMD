@@ -434,6 +434,107 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// Whether the title's own masks of processors for its threads are applied
+/// (`SetThreadGroupAffinity`). They name the console's processors, whose
+/// cores are all alike. Passed as they are on a PC with two kinds of cores,
+/// a mask can hold a title thread to the slow ones: on the i5-13600K the
+/// logical processors 0 to 11 are its six fast cores and 12 to 19 its
+/// efficiency cores. One title thread does about 23 ms of its own code a
+/// frame there (`docs/findings-nvidia.md`), where the console's slower
+/// processor fits the same work in 33 ms.
+///
+/// `VICTORY_TITLE_AFFINITY=0`: not applied; the thread keeps the process's
+/// processors, the host's scheduler places it, and `GetThreadGroupAffinity`
+/// answers with the mask the title asked for. Unset or anything else: applied
+/// as asked, as before. Off by default until measured. Either way the first
+/// 64 calls are logged with the thread and its mask, so a profile's thread
+/// ids can be matched to the cores the title chose.
+fn title_affinity_applied() -> bool {
+    static APPLIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APPLIED.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_none_or(|v| v != "0"))
+}
+
+/// The masks asked for and not applied ([`title_affinity_applied`]), by
+/// thread id: (thread, mask, group).
+static AFFINITY_ASKED: std::sync::Mutex<Vec<(u32, usize, u16)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`title_affinity_applied`].
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::System::Threading as host;
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    if affinity.is_null() {
+        // SAFETY: the title's own arguments; the host refuses a null mask.
+        return unsafe { host::SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    // SAFETY: the title passes a valid mask, and a thread handle.
+    let (asked, id) = unsafe { (*affinity, host::GetThreadId(thread)) };
+    let applied = title_affinity_applied();
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_power_of_two() {
+        tracing::info!(
+            thread = id,
+            mask = format_args!("{:#x}", asked.Mask),
+            group = asked.Group,
+            applied,
+            calls = n,
+            "the title's processors for a thread (VICTORY_TITLE_AFFINITY)"
+        );
+    }
+    if applied {
+        // SAFETY: the title's own arguments.
+        return unsafe { host::SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    let mut asked_all = AFFINITY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = asked_all.iter().position(|a| a.0 == id);
+    if !previous.is_null() {
+        match before.map(|i| (asked_all[i].1, asked_all[i].2)) {
+            // SAFETY: the title passes room for the previous mask.
+            Some((mask, group)) => unsafe {
+                (*previous).Mask = mask;
+                (*previous).Group = group;
+            },
+            // SAFETY: as above, and a thread handle.
+            None if unsafe { host::GetThreadGroupAffinity(thread, previous) } == 0 => return 0,
+            None => {}
+        }
+    }
+    match before {
+        Some(i) => asked_all[i] = (id, asked.Mask, asked.Group),
+        None => asked_all.push((id, asked.Mask, asked.Group)),
+    }
+    1
+}
+
+/// [`title_affinity_applied`]: a mask the title asked for and did not get is
+/// what it is told it has.
+pub extern "system" fn GetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use windows_sys::Win32::System::Threading as host;
+    // SAFETY: the title's own arguments.
+    let ok = unsafe { host::GetThreadGroupAffinity(thread, affinity) };
+    if ok == 0 || title_affinity_applied() {
+        return ok;
+    }
+    // SAFETY: a thread handle.
+    let id = unsafe { host::GetThreadId(thread) };
+    let asked_all = AFFINITY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, mask, group)) = asked_all.iter().find(|a| a.0 == id) {
+        // SAFETY: filled by the host just now, so writable.
+        unsafe {
+            (*affinity).Mask = mask;
+            (*affinity).Group = group;
+        }
+    }
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -445,6 +546,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            "api-ms-win-core-processtopology-*",
         ],
         exports: vec![
             hle_export!(__p___argc),
@@ -469,6 +571,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(GetThreadGroupAffinity),
         ],
     }
 }

@@ -2387,6 +2387,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
     up: Option<upq::Slot>,
+    /// With [`beside`]: what the thread beside records for it, taken off by
+    /// `Host::submit` before the flight goes into the line.
+    beside: Option<beside::Record>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2814,6 +2817,9 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Small structure-size query ranges to land early on the flight's fence.
     size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// With [`beside`]: what the thread beside sends, handed to it once the
+    /// flight is in the line.
+    beside: Option<beside::Packet>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -2891,6 +2897,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Whether any flights are still in the air or being landed by the relay.
+#[allow(dead_code)]
 pub(crate) fn flights_in_air() -> bool {
     let line = line();
     !line.line.is_empty() || line.settling
@@ -2904,15 +2911,57 @@ struct SizeFlight {
 }
 
 /// Flights with pending structure-size targets, pushed on `victory-submit`
-/// and drained by `Host::land_sizes_now`.
+/// and drained by `Host::land_sizes_now` or `sizes_worker`.
 static SIZE_FLIGHTS: Mutex<Vec<SizeFlight>> = Mutex::new(Vec::new());
 
-/// Serializes `Host::land_sizes_now` across callers so a second caller cannot
-/// return before the first finishes waiting on and merging drained flights.
+/// Wakes `sizes_worker` (`VICTORY_BVH_SIZES_TRAP=1`) when a `SizeFlight` is
+/// pushed or a flagged submission finishes on `victory-submit`.
+static SIZE_FLIGHTS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Set when a flagged submission completes on `victory-submit` so
+/// `sizes_worker` checks whether an armed trap can disarm even if no
+/// `SizeFlight` was produced.
+static SIZE_TRAP_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Spawns `sizes_worker` at most once when `VICTORY_BVH_SIZES_TRAP=1`.
+static SIZE_WORKER: std::sync::Once = std::sync::Once::new();
+
+/// Serializes `Host::land_sizes_now` / `Host::land_sizes_for_trap` across
+/// callers so a second caller cannot return before the first finishes waiting
+/// on and merging drained flights.
 static SIZE_LAND_LOCK: Mutex<()> = Mutex::new(());
 
 /// Since startup: size waits, fence-wait us, merge us, bytes landed.
 static SIZE_LAND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Wakes `sizes_worker` to re-check armed size-trap state after a flagged
+/// submission finishes on `victory-submit` (`VICTORY_BVH_SIZES_TRAP=1`).
+pub(crate) fn notify_sizes_worker() {
+    SIZE_TRAP_CHECK.store(true, Ordering::Release);
+    SIZE_WORKER.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-sizes".into()).spawn(sizes_worker);
+    });
+    SIZE_FLIGHTS_MOVED.notify_one();
+}
+
+/// Background waiter (`VICTORY_BVH_SIZES_TRAP=1`) that lands structure-size
+/// targets and disarms `PAGE_NOACCESS` proactively as soon as each size
+/// flight's GPU fence completes, so late CPU readers take zero page faults.
+fn sizes_worker() {
+    let Some(host) = host() else {
+        return;
+    };
+    loop {
+        {
+            let mut pending = SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+            while pending.is_empty() && !SIZE_TRAP_CHECK.swap(false, Ordering::AcqRel) {
+                pending = SIZE_FLIGHTS_MOVED.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let snap = crate::watch::size_trap_snapshot();
+        host.land_sizes_for_trap(snap, false);
+    }
+}
 
 /// Owned Win32 event closed when its owning thread exits.
 struct OwnedEvent(HANDLE);
@@ -3343,8 +3392,9 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let ahead: Vec<&HostList> = ahead.collect();
     // Do not fold later passes behind a size-query submission so its GPU
-    // fence signals right after the query finishes (`VICTORY_BVH_SIZES_FENCE=1`).
-    if crate::memory::sizes_fence() && ahead.iter().any(|l| crate::memory::list_asks_sizes(l)) {
+    // fence signals right after the query finishes (`VICTORY_BVH_SIZES_FENCE=1`
+    // or `VICTORY_BVH_SIZES_TRAP=1`).
+    if crate::memory::sizes_early() && ahead.iter().any(|l| crate::memory::list_asks_sizes(l)) {
         return false;
     }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -3479,6 +3529,15 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// With `VICTORY_SEND_BESIDE` ([`beside`]): a change of tile mappings goes to
+/// the drawing queue behind the lists the thread beside still holds, as it
+/// went behind them when the submitting thread sent them itself.
+pub(crate) fn before_tile_mappings() {
+    if beside::on() {
+        beside::drain(beside::AT_TILES);
+    }
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -3857,6 +3916,7 @@ fn late_line(frames: f64) {
             w[WHY_FENCE],
         );
     }
+    beside::frame_line(frames);
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -3937,6 +3997,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod beside;
 mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -4516,12 +4577,16 @@ impl Host {
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
-        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        // (`VICTORY_SEND_BESIDE`, [`beside`]: numbered here; the thread beside
+        // puts it on the queue, and `QUEUE_ORDER` says so then.)
+        let beside_now = flown && beside::on();
+        let mut order = (relay() && !beside_now).then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         let sent_as = match order.as_mut() {
             Some(order) => {
                 **order += 1;
                 **order
             }
+            None if beside_now => beside::number(),
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
@@ -4554,7 +4619,32 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
-        if !dirty.is_empty() {
+        // `VICTORY_SEND_BESIDE` ([`beside`]): the thread beside records the
+        // sends and sends the list; the memory they read stays with the plan,
+        // as without it.
+        let (mut own, kept) = match own {
+            Some(own) if beside_now => {
+                let (memory, lent) = own.lend();
+                (Some(lent), Some(memory))
+            }
+            own => (own, None),
+        };
+        let mut beside_up = None;
+        if beside_now && !dirty.is_empty() {
+            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+            };
+            let job = beside::UpList::new(&sync, &mut dirty, own.take(), &whole, work);
+            if job.reads_cpu_sides() {
+                // The card would read CPU sides that later submissions
+                // write: sent now, behind what the thread beside holds.
+                beside::drain(beside::AT_CPU_SIDES);
+                job.send(self, sent_as);
+            } else {
+                beside_up = Some(job);
+            }
+            used.push((false, sync));
+        } else if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4689,8 +4779,9 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            sends: own.map(send::Own::memory),
+            sends: own.map(send::Own::memory).or(kept),
             up,
+            beside: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4742,7 +4833,20 @@ impl Host {
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        // (`VICTORY_SEND_BESIDE`: the compare is the plan's, recorded by the
+        // thread beside before the submission's lists go to the queue.)
+        let mut beside_compare = None;
+        if beside_now && plan.ranges.iter().any(|r| r.compared) {
+            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list for the compare of host copies in the card's memory"));
+            };
+            match check.1.cast() {
+                Ok(list) => plan.check = Some(list),
+                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            }
+            beside_compare = Some(beside::CompareList::new(&check, &plan.ranges, flown, work));
+            plan.lists.push((true, check));
+        } else if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -4787,6 +4891,9 @@ impl Host {
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
+        }
+        if beside_now {
+            plan.beside = Some(beside::Record::new(beside_up, beside_compare, sent_as));
         }
         work.out += 1;
         Some(plan)
@@ -5014,6 +5121,9 @@ impl Host {
         // been given to the queue. On the copy queue, those landed here.
         let ahead = match copy_queue {
             Some(_) => 0,
+            // (`VICTORY_SEND_BESIDE`: those the thread beside has sent; a
+            // flight in the line may still wait there.)
+            None if beside::on() => beside::queued(),
             None => line().target,
         };
         // SAFETY: the list's last run was waited for by this thread; live
@@ -5493,11 +5603,27 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             (fence_val, *flying >= late_most())
         };
-        if crate::memory::sizes_fence() && !size_targets.is_empty() {
+        // `VICTORY_SEND_BESIDE` ([`beside`]): in the line first (a sweep sees
+        // it in the air), then to the thread beside, which sends it.
+        if let Some(packet) = sent.beside {
+            beside::hand(packet);
+        }
+        let has_sizes_early = crate::memory::sizes_early() && !size_targets.is_empty();
+        let fence_land = crate::memory::sizes_fence() && !size_targets.is_empty();
+        if has_sizes_early {
+            if crate::memory::sizes_trap() {
+                crate::watch::ensure_size_trap_armed_for_flight();
+            }
             SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).push(SizeFlight {
                 fence: fence_val,
                 targets: size_targets,
             });
+            if crate::memory::sizes_trap() {
+                SIZE_WORKER.call_once(|| {
+                    let _ = std::thread::Builder::new().name("victory-sizes".into()).spawn(sizes_worker);
+                });
+                SIZE_FLIGHTS_MOVED.notify_one();
+            }
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -5514,22 +5640,52 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        if fence_land {
+            let _waiting = crate::timeline::span("a submission waits for structure sizes");
+            self.land_sizes_now();
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
 
     /// Waits on the calling thread only for pending structure-size flight
     /// fence(s) and merges their small non-carded target buffers directly
-    /// into title memory (`VICTORY_BVH_SIZES_FENCE=1`).
+    /// into title memory (`VICTORY_BVH_SIZES_FENCE=1`, or cold bootstrap for
+    /// `VICTORY_BVH_SIZES_TRAP=1`).
     ///
     /// Updating each shadow's `before` snapshot inside
     /// `Shadow::relay_merge_range` ensures `relay_worker` later sees no diff
     /// for those bytes and never overwrites subsequent CPU writes.
     pub(crate) fn land_sizes_now(&self) {
+        self.land_sizes_inner(false, None, false);
+    }
+
+    /// Lands pending structure-size flights and disarms `PAGE_NOACCESS` if
+    /// `snap`'s generation is still current (`VICTORY_BVH_SIZES_TRAP=1`).
+    pub(crate) fn land_sizes_for_trap(&self, snap: Option<(u64, u64)>, from_fault: bool) {
+        self.land_sizes_inner(true, snap, from_fault);
+    }
+
+    fn land_sizes_inner(&self, trap_mode: bool, snap: Option<(u64, u64)>, from_fault: bool) {
         let _landing_sizes = SIZE_LAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let flights = {
             let mut pending = SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() {
+                drop(pending);
+                if trap_mode
+                    && let Some((epoch, pending_before)) = snap
+                {
+                    // Reverse order of `victory-submit`'s writes (`SIZE_FLIGHTS.push`
+                    // happens-before `running_sizes = None`): if `LANE` has no
+                    // pending size work `< pending_before` and `SIZE_FLIGHTS` is
+                    // still empty, every armed flight up to `epoch` is already landed.
+                    let ready = from_fault
+                        || (crate::queue::behind::has_no_pending_sizes(pending_before)
+                            && SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+                    if ready && crate::watch::disarm_size_trap_if_gen(epoch) && !from_fault {
+                        crate::watch::record_size_trap_proactive();
+                    }
+                }
                 return;
             }
             std::mem::take(&mut *pending)
@@ -5543,7 +5699,7 @@ impl Host {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| {
                     tracing::warn!(
-                        "VICTORY_BVH_SIZES_FENCE=1: a size-query target is carded; falling back to relay wait"
+                        "early BVH size landing: a size-query target is carded; falling back to relay wait"
                     );
                 });
             }
@@ -5558,6 +5714,13 @@ impl Host {
             } else {
                 let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
                 self.settle(&mut submitted, WHY_READ);
+            }
+            if trap_mode
+                && let Some((epoch, _)) = snap
+                && crate::watch::disarm_size_trap_if_gen(epoch)
+                && !from_fault
+            {
+                crate::watch::record_size_trap_proactive();
             }
             return;
         }
@@ -5588,9 +5751,30 @@ impl Host {
         let merge_began = std::time::Instant::now();
         let (mut now, mut title) = (Vec::new(), Vec::new());
         let mut merged = 0usize;
+        let mut direct_fallback = false;
         for flight in flights {
             for (shadow, address, len) in flight.targets {
-                merged += shadow.relay_merge_range(address, len, &mut now, &mut title);
+                if trap_mode {
+                    match shadow.relay_merge_range_beside(address, len, &mut now, &mut title) {
+                        Some(n) => merged += n,
+                        None => {
+                            if !direct_fallback {
+                                crate::watch::disarm_size_trap_now();
+                                direct_fallback = true;
+                            }
+                            merged += shadow.relay_merge_range(address, len, &mut now, &mut title);
+                        }
+                    }
+                } else {
+                    merged += shadow.relay_merge_range(address, len, &mut now, &mut title);
+                }
+            }
+        }
+        if trap_mode && let Some((epoch, _)) = snap {
+            if direct_fallback {
+                crate::watch::rearm_size_trap_if_newer(epoch);
+            } else if crate::watch::disarm_size_trap_if_gen(epoch) && !from_fault {
+                crate::watch::record_size_trap_proactive();
             }
         }
         let merge_us = merge_began.elapsed().as_micros() as u64;
@@ -5599,15 +5783,18 @@ impl Host {
         let total_merge_us = SIZE_LAND_STATS[2].fetch_add(merge_us, Ordering::Relaxed) + merge_us;
         let total_bytes = SIZE_LAND_STATS[3].fetch_add(merged as u64, Ordering::Relaxed) + merged as u64;
         if n.is_power_of_two() || n.is_multiple_of(100) {
+            let mode = if trap_mode { "VICTORY_BVH_SIZES_TRAP=1" } else { "VICTORY_BVH_SIZES_FENCE=1" };
             tracing::info!(
+                mode,
                 n,
                 frame = crate::frame::current(),
+                from_fault,
                 fence_ms = format_args!("{:.2}", fence_us as f64 / 1000.0),
                 avg_fence_ms = format_args!("{:.2}", total_wait_us as f64 / 1000.0 / n as f64),
                 avg_merge_us = total_merge_us / n,
                 merged,
                 total_bytes,
-                "VICTORY_BVH_SIZES_FENCE=1: landed structure sizes on flight fence"
+                "landed structure sizes on flight fence"
             );
         }
     }
@@ -5646,6 +5833,10 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+        }
+        // `VICTORY_SEND_BESIDE` ([`beside`]): in the line first, then sent.
+        if let Some(packet) = sent.beside {
+            beside::hand(packet);
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -5882,6 +6073,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        // `VICTORY_SEND_BESIDE` ([`beside`]): this one goes to the queue from
+        // here, behind what the thread beside holds.
+        if !late && beside::on() {
+            beside::before_inline();
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -6079,6 +6275,10 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let card = self.card_before(&declared, &picked, flown);
+        // `VICTORY_SEND_BESIDE` ([`beside`]): what the thread beside records
+        // for this submission, off its plan.
+        let beside_now = flown && beside::on();
+        let (card, mut record) = if beside_now { beside::record_of(card) } else { (card, None) };
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6125,19 +6325,34 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            // `VICTORY_SEND_BESIDE` ([`beside`]): the thread beside sends them
+            // and signals the value reserved here, once the flight is in the
+            // line (`Host::send_late`, `Host::execute_own`).
+            let mut to_send = None;
+            let signalled = if beside_now {
+                #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+                let mut packet = beside::Packet::new(std::mem::take(&mut lists), cuts, *submitted, record.take());
+                #[cfg(feature = "diagnostics")]
+                packet.stamp(stamp);
+                to_send = Some(packet);
+                Ok(())
+            } else {
+                // SAFETY: closed lists; the fence is ours.
+                unsafe {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
+            if to_send.is_none() {
+                awake::sent(&self.device);
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                self.card_sent();
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -6151,7 +6366,7 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             let mut size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            if crate::memory::sizes_fence() {
+            if crate::memory::sizes_early() {
                 for list in runs {
                     for (shadow, at, len) in &list.deferred().size_targets {
                         if !size_targets
@@ -6175,6 +6390,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
                 size_targets,
+                beside: to_send,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -9019,6 +9235,18 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    if !title_dst && crate::watch::is_size_trapped_range(src as usize, len) {
+        // SAFETY: `dst` is host memory of `len` bytes provided by our caller.
+        let slice = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        if read_via_beside(src as usize, slice) {
+            return;
+        }
+    } else if title_dst
+        && crate::watch::is_size_trapped_range(dst as usize, len)
+        && write_via_beside(dst as usize, src, len)
+    {
+        return;
+    }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -9122,9 +9350,64 @@ fn zero(to: *mut u8, n: usize) {
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
-/// readable.
+/// readable. When `VICTORY_BVH_SIZES_TRAP=1` currently holds `PAGE_NOACCESS`
+/// on a size page inside `[src, src + dst.len())`, reads via our `beside`
+/// alias mapping so host refreshes never fail on the title's trap.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::watch::is_size_trapped_range(src as usize, dst.len()) && read_via_beside(src as usize, dst) {
+        return true;
+    }
     read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// Reads directly from `src` (e.g. a `beside` alias mapping) into `dst`.
+pub(crate) fn read_direct(src: *const u8, dst: &mut [u8]) -> bool {
+    read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// Reads `[at, at + dst.len())` via `crate::inplace::beside`, 64 KiB block by
+/// 64 KiB block, while holding `title_memory_reading`.
+fn read_via_beside(at: usize, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    let _reading = crate::watch::title_memory_reading();
+    let mut done = 0usize;
+    while done < dst.len() {
+        let cur = at + done;
+        let chunk = (65536 - (cur % 65536)).min(dst.len() - done);
+        let Some(beside) = crate::inplace::beside(cur, chunk) else {
+            return false;
+        };
+        if !read(beside as *const u8, dst[done..done + chunk].as_mut_ptr(), chunk) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Copies `[src, src + len)` into title memory `[at, at + len)` via
+/// `crate::inplace::beside` while the title VA remains `PAGE_NOACCESS`.
+fn write_via_beside(at: usize, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let _reading = crate::watch::title_memory_reading();
+    let mut done = 0usize;
+    while done < len {
+        let cur = at + done;
+        let chunk = (65536 - (cur % 65536)).min(len - done);
+        let Some(beside) = crate::inplace::beside(cur, chunk) else {
+            return false;
+        };
+        if !read(src.wrapping_add(done), beside as *mut u8, chunk) {
+            return false;
+        }
+        done += chunk;
+    }
+    crate::watch::note_size_landed(at, len);
+    true
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
@@ -10101,6 +10384,11 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // `VICTORY_SEND_BESIDE` ([`beside`]): the copy into the back
+            // buffer is on the queue before the swap chain presents it.
+            if beside::on() {
+                beside::drain(beside::AT_PRESENT);
+            }
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
