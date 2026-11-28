@@ -867,7 +867,26 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        #[cfg(windows)]
+        if throttle_wait() {
+            // After the store: a waiter that saw the old count looks again (x86 keeps stores
+            // in order).
+            victory_core::LANDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: the address of a static; it wakes the threads waiting on it, if any.
+            unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(std::ptr::from_ref(&victory_core::LANDED).cast()) };
+        }
     }
+}
+
+/// Whether the title's threads that wait on memory sleep until it changes, instead of
+/// spinning (`VICTORY_THROTTLE_WAIT=1`, read again in `victory-loader`'s `console_insn`
+/// `waits_sleep`, where the waits are; off by default, not measured yet): each value written
+/// at the bottom of the pipe bumps [`victory_core::LANDED`] and wakes the threads sleeping on
+/// it. The title's frame throttle waits on such a value, the counter of the frame before last.
+#[cfg(windows)]
+fn throttle_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THROTTLE_WAIT").is_some_and(|v| v == "1"))
 }
 
 /// What the title's GPU time is made to look like, in ticks
@@ -927,6 +946,9 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    // `VICTORY_DELAY_PRESENT_US` (a causal probe, off): the title's frame made longer on purpose.
+    #[cfg(windows)]
+    crate::delay::present();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");

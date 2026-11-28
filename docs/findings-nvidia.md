@@ -1151,11 +1151,11 @@ Series X, 2560x1440, DLSS Quality, release build: 26-30 fps in the opening rooms
   `VICTORY_SHOW_NEW_LATER=1`, `VICTORY_POOL_SMALL=0`, `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`,
   `VICTORY_SYNC_FINE=1`, `VICTORY_PIPELINE_BOOK=1`, `VICTORY_CARD_BUFFERS_MIN_KB=64` (now our NVIDIA default),
   `VICTORY_WC_NO_BACK=1` with `_MIN_KB=1024` (ported here, not yet measured);
-- switches only it has: `VICTORY_HEAP_SYNC_FIRST=1` and `VICTORY_HEAP_SYNC_AT_SUBMIT=1` (the heaps' round
-  begins earlier / at the title's submit; 2.7-5.8 ms a frame of waiting in their run), `VICTORY_SOFT_VIEWS=copies`,
-  `VICTORY_EARLY_DEPTH=1`, `VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298` (two water light programs,
-  about 15 ms of the card on water), `VICTORY_PRELUDE_UPLOADS=1`, `VICTORY_TABLED_REREAD=1`,
-  `VICTORY_QUEUE_HOST_TEXTURES=0`.
+- switches only it has (named here without our prefix, since this tree does not read them): `HEAP_SYNC_FIRST=1`
+  and `HEAP_SYNC_AT_SUBMIT=1` (the heaps' round begins earlier / at the title's submit; 2.7-5.8 ms a frame of
+  waiting in their run), `SOFT_VIEWS=copies`, `EARLY_DEPTH=1`, `LEAVE_OUT=02384a60fda6f2d0,731a39171b568298`
+  (two water light programs, about 15 ms of the card on water), `PRELUDE_UPLOADS=1`, `TABLED_REREAD=1`,
+  `QUEUE_HOST_TEXTURES=0`.
 It runs the release build; all our measurements are of `target\diag` (diagnostics counters on). Next, when the
 PC is ours: a warm release run of ours against a warm diag run; then one run with the eleven switches we
 already have; then, measured one at a time, ports of the heap-sync pair, early depth and the leave-out.
@@ -1500,8 +1500,8 @@ MinMaxDilate5x5, ShadowTileClassify and ShadowTileBalanceRTCost translate in the
 approximate one, so a half-tile result from that is ruled out. The lead left: cross-lane reads right after a
 per-lane loop (in the mask generator, the ray trace and the two tile-cost programs). On NVIDIA, lanes that
 leave a loop early can run on as their own wave, so a ballot or first-lane read behind the loop sees part of the
-wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed it with `VICTORY_LOOPS_WAVE`
-and `VICTORY_LDS_FIRST_INIT` (its commit 64d4931), which this tree does not have. They are being ported behind
+wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed it with its `LOOPS_WAVE`
+and `LDS_FIRST_INIT` switches (its commit 64d4931), which this tree does not have. They are being ported behind
 switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
 
 ### More windows in mapped card memory, and a core of its own (`[winroom-1128]`, `[lanecore-1128]`, 112, 113 against 111)
@@ -1513,6 +1513,94 @@ a frame, and fps 16.57 against 17.0: the windows it adds are not the ones refres
 `VICTORY_LANE_CORE=1` (the submitting thread alone on the last performance core, every other thread off it):
 16.33 fps against 17.0; the thread's total 53.8 against 51.7 ms, its lists 29.9 against 27.5. It is no faster
 alone, so the other half of its core is not what slows it. Off.
+
+### The title's throttle asleep (`[throttle-1128]`, opus-innovator's, 114/115): off
+
+`VICTORY_THROTTLE_WAIT=1`: the title's frame throttle (one monitorx and one mwaitx place, trapped on this Intel
+CPU) waits on an address our landing writes wake, with a 2 ms cap, instead of spinning on a performance core.
+340-344 waits a second, 28 % ended by a change (about 570 us), the rest at the cap; about 548 ms a second asleep,
+so the title really waits on our pipeline every frame. 17.79 fps against 18.4 on the same build, the submitting
+thread 51.6 against 50.5 ms: the spinner took nothing the frame needed. Off; the title-threads lane is closed.
+
+### The allocator journal, cheaper (`[allocj2-1129]`, opus-researcher's, 116-119, 121)
+
+Patch -6 stopped the guards asking Windows whether an open allocator block is a view (the watch's time 18-24 ms
+under `=1` in 110 against 8.2 in 116). With it, `=1` and `VICTORY_ALLOC_JOURNAL_KEEP=1` (116, a ceiling: KEEP=1
+can leave a few late writes untold) took the submitting thread to 47.4 ms against 50.5 (115, default), and KEEP=4
+(117) back to 51.6: the 4x repeat tells 23 MB a frame against 5.7. Patches -7/-8 make the late writers (the title's
+per-thread list leaf, port 2's stubs, a table copy) mark the 4 KiB parts they write, and -9 counts the check's own
+timing apart. In 121, with KEEP=1: first writes untold 0.00-0.06, but changed 64-byte pieces still 35-69 a frame
+untold (0.4-12.6 of them only the check's timing); KEEP=2 3.25 or less, KEEP=4 0. Not yet a candidate.
+
+### Port 1 on the card (`[nsight-port1-1129]`, opus-innovator's, reading only)
+
+One GPU Trace frame with `VICTORY_PORT_CONSTANTS=1` (`probes\nsight-20261129-000553-port1`, the 23:56 build of 760c996
+with the throttle patch, off; the trace script's switches and the NVIDIA defaults; the sunroom save at 170 s),
+against the default frame of `[nsight2-1128]` (23:15). The run's own lines: 7.3-7.7 fps, the card 97-100 % busy,
+port 1's one region (185 MB) in place.
+
+| one frame | default | port 1 |
+|---|---|---|
+| the title's draws | 10.4 ms (1,391 actions) | 69.4 ms (1,490) |
+| the title's dispatches | 15.7 ms | 53.8 ms |
+| our copies and passes | 5.5 ms | 4.0 ms |
+| PCIe read / write | 54 / 85 MB | 104 / 201 MB |
+
+- The cost is spread over the title's passes, not a few: the longest takes 4.3 ms; the long ones run at 0.3-8 % SM
+  throughput, and each moves only 0.4-5.7 MB over the bus. Every pass waits on reads of the heap in the PC's
+  memory: its constants, and the skinned vertices that the skinning passes write there (port 1's own notes) and
+  the draws read back. Draws are 6.7 times slower, dispatches 3.4.
+- So shaders cannot read this heap in place, with resizable BAR or without. Port 1's CPU saving could only be kept
+  with a copy in the card's memory that the shaders read, filled from the in-place heap by copy-engine pulls of the
+  pages the title wrote (no compare on the CPU, nothing taken or sent). Not tried; a large change.
+- In the same run, copies in the card's memory still took 9.7-10.6 ms a frame with the 174 MB buffer in place.
+  Most of that part is not this buffer.
+- Seen in both frames: shaders rewrite the title's 21 MB committed buffer (the one `VICTORY_RESOURCE_WATCH`
+  watches) every frame, and all of it is fetched back (321 pieces, 21 MB a frame). The write watch then finds its
+  321 pages written, and a refresh compares 21 MB (1.6 ms a frame) to find nothing changed. Whether anything on the
+  CPU reads this buffer is the next question: if nothing does, the fetch, its merge on the landing threads and the
+  echo can go.
+
+### The submitting thread is the wall: causal probes (`[causal-1129]`, opus-innovator's, 120)
+
+Tonight's cuts to the submitting thread never moved fps, so the question was whether the frame waits on that
+thread at all. Two new probes slow one stage on purpose and measure how much of the delay reaches the frame, as
+the causal profiler Coz does. Both are diagnostics only and off unless set:
+- `VICTORY_DELAY_SUBMIT_US` spins at the start of each submission, under the submission lock (600 µs in the
+  alternation);
+- `VICTORY_DELAY_PRESENT_US` spins in the title's present, before anything else (10 ms).
+
+Run 120-causal: the 00:42 build of 760c996 and the shared tree's changes (all off), the NVIDIA defaults and the
+run script's switches, the sunroom save (after-1338), Series S profile. `VICTORY_AB=30,VICTORY_DELAY_SUBMIT_US,
+VICTORY_DELAY_PRESENT_US` gave 18 phases of 30 s, all four combinations about four times each, in one run.
+
+- Phases 0 and 1 were still loading (4 and 107 draws a frame), and are left out.
+- Three phases have a p90 above 100 ms (hitches: 6, 16, 17), and are left out too.
+- The scene was not still: draws fell from about 6,300 a frame to 2,000 over the run. So the effects are fitted
+  over the phases with a trend term (by phase number, or by draws), not read off one pair.
+
+| probe | put in a frame | the frame grew (13 phases) | share that reached the frame |
+|---|---|---|---|
+| submit, 600 µs a submission | 9.2-9.6 ms (15.4-16.1 submissions a frame, from its count lines) | +7.8 to +9.0 ms, ±1.6-2.0 | 83-95 % |
+| present, 10 ms | 10 ms | +0.6 to +2.8 ms, ±1.6-2.1 | 6-28 % |
+
+- **What it means:** the submitting thread is the frame's wall, and the title's own thread waits on us: it has
+  slack, which fits its present waiting about 21 ms a frame for the previous frame's send (tl-1128b). About 0.9 ms
+  of every ms taken off the submitting thread should reach the frame, until the title's slack runs out: over
+  7 ms, by the present probe.
+- **Why the earlier cuts showed nothing:** the cuts that left the thread's own total smaller, such as
+  `[touched-1128]`'s -2.9 ms, should have given about -2.5 ms a frame [EST]. That is below what two separate runs
+  can resolve (±7-9 % each). The ones whose saving the thread's other parts took back, such as
+  `VICTORY_SEND_BESIDE` and the core of its own, saved nothing to transmit.
+- **What this changes:**
+  - Small cuts that leave the thread's total smaller are real gains, opus-researcher's KEEP=1 journal (about
+    -3 ms of the thread) among them.
+  - Measure them inside one run with `VICTORY_AB`, read paired or fitted (`ab-read.py`), not across runs. Here 13
+    phases resolved effects of about ±2 ms.
+  - Judge every cut by the thread's total, not by one of its parts.
+- **Caveat:** the spin holds the submission lock. A cut to work done outside the lock may transmit less.
+- **Not tried:** making the thread a wall no more by splitting its chain over more threads, rather than cutting
+  its parts.
 
 ### Also tried today, no gain
 

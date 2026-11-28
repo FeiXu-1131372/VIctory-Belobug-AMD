@@ -38,6 +38,8 @@ pub use refused::on_allocation_refused;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod delay;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

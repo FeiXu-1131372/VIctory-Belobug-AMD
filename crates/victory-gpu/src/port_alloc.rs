@@ -65,7 +65,7 @@
 //! of the title, so nothing changes there. Not run on AMD.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
 /// The journal's mode (`VICTORY_ALLOC_JOURNAL`): 0 off, 1 trusted in place
 /// of the guards on the allocator's blocks, 2 the check.
@@ -167,6 +167,27 @@ pub fn noted_address() -> usize {
     noted as *const () as usize
 }
 
+/// What the title's marked writers read (`victory_loader::alloc_sites`'s
+/// `LISTS`, `CELLS_LEN` bytes): the heap's first block's first byte, its
+/// bytes (0: none, nothing is marked), the map of marks (a byte per 4 KiB
+/// part from the first, set by those writers after they wrote; taken by the
+/// askings).
+#[repr(C)]
+pub struct Cells {
+    base: AtomicUsize,
+    len: AtomicUsize,
+    map: AtomicPtr<AtomicU64>,
+}
+
+const _: () = assert!(size_of::<Cells>() == 24);
+
+static CELLS: Cells = Cells { base: AtomicUsize::new(0), len: AtomicUsize::new(0), map: AtomicPtr::new(std::ptr::null_mut()) };
+
+/// Where the marked writers' cells are, for `alloc_sites::apply_marks`.
+pub fn cells_address() -> usize {
+    std::ptr::from_ref(&CELLS) as usize
+}
+
 /// The heap's maps: whole blocks from `base`, `blocks` of them.
 struct Maps {
     base: usize,
@@ -200,6 +221,10 @@ struct Maps {
     /// Per block (`=1` with [`large`]): the last frame a large piece handed
     /// out in it keeps it guarded through; 0: none.
     held: Box<[AtomicU64]>,
+    /// The map of marks ([`Cells`]): a byte per part, two words a block and
+    /// a spare two (a record's last byte past the heap). Leaked: the marked
+    /// writers may mark it for as long as the title runs.
+    marked: &'static [AtomicU64],
     /// Port #2's heap the maps are of (start, length): another, and nothing
     /// is trusted.
     heap: (u64, u64),
@@ -218,7 +243,7 @@ fn maps() -> Option<&'static Maps> {
         return Some(maps);
     }
     let (start, len) = crate::port_descriptors::heap()?;
-    Some(MAPS.get_or_init(|| {
+    let m = MAPS.get_or_init(|| {
         let (base, blocks) = geometry(start as usize, len as usize);
         let bytes = blocks * BLOCK;
         let first_word = base / BLOCK / 64;
@@ -247,9 +272,58 @@ fn maps() -> Option<&'static Maps> {
             owned: (0..words).map(|_| AtomicU64::new(0)).collect(),
             first_word,
             held: (0..blocks).map(|_| AtomicU64::new(0)).collect(),
+            marked: Box::leak((0..2 * blocks + 2).map(|_| AtomicU64::new(0)).collect()),
             heap: (start, len),
         }
-    }))
+    });
+    publish_marks(m);
+    Some(m)
+}
+
+/// The map of marks of `m` given to the marked writers ([`Cells`]) and to
+/// port #2's record stores (`crate::port_descriptors::touch`). (By each
+/// thread that found no maps yet: the same values.)
+fn publish_marks(m: &'static Maps) {
+    CELLS.map.store(m.marked.as_ptr().cast_mut(), Relaxed);
+    CELLS.base.store(m.base, Relaxed);
+    // Last: a writer that sees a length sees the rest.
+    CELLS.len.store(m.blocks * BLOCK, Release);
+    let ported = crate::port_descriptors::touch(m.heap.0, m.base, m.marked.as_ptr());
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            ported,
+            "frame allocator journal: the title's marked writers mark the parts they write from now on (port 2's record stores too if \
+             ported)"
+        );
+    }
+}
+
+/// The marks of a block's parts (its two words of the map), a bit each,
+/// taken.
+fn take_marks(words: &[AtomicU64]) -> u16 {
+    marks_of(words, |word| word.swap(0, SeqCst))
+}
+
+/// The same, looked at and left (`=2`: those marked since this asking took
+/// them, told at the next).
+fn peek_marks(words: &[AtomicU64]) -> u16 {
+    marks_of(words, |word| word.load(SeqCst))
+}
+
+fn marks_of(words: &[AtomicU64], read: impl Fn(&AtomicU64) -> u64) -> u16 {
+    let mut bits = 0u16;
+    for (w, word) in words.iter().enumerate() {
+        if word.load(Relaxed) == 0 {
+            continue;
+        }
+        for (i, b) in read(word).to_le_bytes().iter().enumerate() {
+            if *b != 0 {
+                bits |= 1 << (8 * w + i);
+            }
+        }
+    }
+    bits
 }
 
 impl Maps {
@@ -339,15 +413,28 @@ static CHANGED_OWNED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// [`KEEPS`]: first writes, changed 64 bytes.
 static FAULTS_UNTOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static CHANGED_UNTOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Of the changed 64 bytes `=1` would not tell at the asking that found them,
+/// those whose part a marked writer marked after the asking took the marks:
+/// told at the next asking by `=1`, as the guards tell a write after their
+/// look (the asking compares after its look), so not lost.
+static CHANGED_NEXT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Since the last line: our own writes noted ([`wrote`]); journal askings
 /// (`=1`), the parts they told written, the blocks told whole, the
 /// allocator's blocks looked at. Since the start: the allocator's blocks.
 static OURS: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: the title's copies into the heap noted ([`copied`]);
+/// the guards' askings that took blocks of the heap, their nanoseconds; the
+/// questions to Windows whether the heap is a view, their nanoseconds.
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static GUARDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the last line: pieces of [`COUNTED_LARGE`] or more, their bytes;
 /// pieces of [`large`] or more that held blocks guarded.
 static LARGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static JOURNAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static OWNED: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: parts told by their marks alone (`=1`), parts
+/// marked at the check's askings (`=2`).
+static MARKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the last line: askings of the heap, written blocks compared, first
 /// looks, blocks with shaders' writes, blocks not read or busy, nanoseconds
 /// comparing.
@@ -450,15 +537,52 @@ fn inside(chunk: usize, end: usize, base: usize, blocks: usize) -> Option<(usize
 /// handed out now, if it lies in the heap. Called before (`=2` counts its
 /// write on time) and after (an asking that came between finds it, `=1`).
 pub(crate) fn wrote(at: usize, len: usize) {
+    noted_write(at, len, &OURS);
+}
+
+/// The title's `memcpy` or `memmove` (by renderer port #2's binding of
+/// them) copies, or has copied, into `[at, at + len)`: noted as [`wrote`]
+/// notes, the part of it in the heap.
+pub(crate) fn copied(at: usize, len: usize) {
+    noted_write(at, len, &COPIED);
+}
+
+fn noted_write(at: usize, len: usize, count: &AtomicU64) {
     if !on() || len == 0 {
         return;
     }
-    let end = at.saturating_add(len);
-    let Some(m) = maps().filter(|m| at >= m.base && end <= m.base + m.blocks * BLOCK) else {
+    let Some(m) = maps() else { return };
+    let (from, to) = (at.max(m.base), at.saturating_add(len).min(m.base + m.blocks * BLOCK));
+    if from >= to {
         return;
-    };
-    OURS.fetch_add(1, Relaxed);
-    note(m, at, end);
+    }
+    count.fetch_add(1, Relaxed);
+    note(m, from, to);
+}
+
+/// Whether the journal answers for block `block` (a block number of the
+/// guards', `address / BLOCK`) in place of the guards: [`owned_word`].
+pub(crate) fn trusts(block: usize) -> bool {
+    (owned_word(block / 64) >> (block % 64)) & 1 != 0
+}
+
+/// The guards answered an asking that took blocks of the heap, in `took`.
+pub(crate) fn guarded(took: std::time::Duration) {
+    GUARDS[0].fetch_add(1, Relaxed);
+    GUARDS[1].fetch_add(took.as_nanos() as u64, Relaxed);
+}
+
+/// The guards asked Windows whether the range at `start` is a view, in
+/// `took`: counted if `start` is in the heap.
+pub(crate) fn viewed(start: usize, took: std::time::Duration) {
+    if !on() {
+        return;
+    }
+    let Some(m) = MAPS.get() else { return };
+    if (m.base..m.base + m.blocks * BLOCK).contains(&start) {
+        GUARDS[2].fetch_add(1, Relaxed);
+        GUARDS[3].fetch_add(took.as_nanos() as u64, Relaxed);
+    }
 }
 
 /// Of the 64 blocks of word `word` (block numbers `64 * word..`), those the
@@ -512,12 +636,15 @@ pub(crate) fn journaled(first: usize, last: usize) -> Vec<(usize, u16)> {
     let now = ASKINGS.fetch_add(1, SeqCst) + 1;
     let keep = keep();
     let mut counts = [0u64; 3];
+    let mut marks_told = 0;
     for block in from..to {
         let k = block - base;
         if !m.owns(k) {
             continue;
         }
         counts[2] += 1;
+        // (Taken first: what is marked after is told at the next asking.)
+        let marked = take_marks(&m.marked[2 * k..2 * k + 2]);
         let took = &m.took[2 * k..2 * k + 2];
         let before = ring(took);
         set_ring(took, pushed(before, now));
@@ -530,6 +657,8 @@ pub(crate) fn journaled(first: usize, last: usize) -> Vec<(usize, u16)> {
         } else {
             parts_since(&m.parts[k * PARTS..(k + 1) * PARTS], since)
         };
+        marks_told += u64::from((marked & !parts).count_ones());
+        let parts = parts | marked;
         if parts != 0 {
             counts[0] += u64::from(parts.count_ones());
             out.push((block, parts));
@@ -539,6 +668,7 @@ pub(crate) fn journaled(first: usize, last: usize) -> Vec<(usize, u16)> {
     for (sum, n) in JOURNAL[1..].iter().zip(counts) {
         sum.fetch_add(n, Relaxed);
     }
+    MARKED[0].fetch_add(marks_told, Relaxed);
     out
 }
 
@@ -599,11 +729,14 @@ static WRITER_FROM: [AtomicUsize; WRITERS] = [const { AtomicUsize::new(0) }; WRI
 /// Per writer: how many of its late and missed writes were in the
 /// allocator's blocks (what `=1` would lose of it).
 static WRITER_OWNED: [AtomicU64; WRITERS] = [const { AtomicU64::new(0) }; WRITERS];
+/// Per writer: how many of those `=1` would not tell with `KEEP=1` (what
+/// noting it exactly would save).
+static WRITER_UNTOLD: [AtomicU64; WRITERS] = [const { AtomicU64::new(0) }; WRITERS];
 /// Late and missed first writes whose instruction found no room in it.
 static WRITER_OTHERS: AtomicU64 = AtomicU64::new(0);
 
-fn count_writer(rip: usize, from: usize, owned: bool) {
-    for (((at, n), last), in_owned) in WRITER_AT.iter().zip(&WRITER_N).zip(&WRITER_FROM).zip(&WRITER_OWNED) {
+fn count_writer(rip: usize, from: usize, owned: bool, untold: bool) {
+    for ((((at, n), last), in_owned), not_told) in WRITER_AT.iter().zip(&WRITER_N).zip(&WRITER_FROM).zip(&WRITER_OWNED).zip(&WRITER_UNTOLD) {
         let mut seen = at.load(Relaxed);
         if seen == 0 {
             seen = match at.compare_exchange(0, rip, Relaxed, Relaxed) {
@@ -615,6 +748,9 @@ fn count_writer(rip: usize, from: usize, owned: bool) {
             n.fetch_add(1, Relaxed);
             if owned {
                 in_owned.fetch_add(1, Relaxed);
+            }
+            if untold {
+                not_told.fetch_add(1, Relaxed);
             }
             if from != 0 {
                 last.store(from, Relaxed);
@@ -644,15 +780,23 @@ pub(crate) fn faulted(at: usize, rip: usize, rsp: usize) {
     let piece = m.pieces[(at - m.base) / PIECE].load(Relaxed);
     let class = class(piece, m.asked[block].load(Relaxed), floor());
     FAULTS[class as usize].fetch_add(1, Relaxed);
+    // (Whether `=1` with `KEEP=1` would not tell it, for the writers.)
+    let mut untold_first = false;
     if owned {
         FAULTS_OWNED[class as usize].fetch_add(1, Relaxed);
         // Told at the block's next asking, from its `keep`-th last on (the
         // last is the newest of its four).
         let part = m.parts[(at - m.base) / PART].load(SeqCst);
         let before = ring(&m.history[2 * block..2 * block + 2]);
+        // (A store of code of ours made at run time, the marked writers'
+        // stubs or port #2's: its part is marked just after the store, which
+        // faulted first.)
+        let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+        let marks = !(base..base + size).contains(&rip) && crate::titlewrite::place(rip).is_none();
         for (untold, keep) in FAULTS_UNTOLD.iter().zip(KEEPS) {
-            if !told(part, since(before, keep)) {
+            if !marks && !told(part, since(before, keep)) {
                 untold.fetch_add(1, Relaxed);
+                untold_first |= keep == 1;
             }
         }
     }
@@ -665,7 +809,7 @@ pub(crate) fn faulted(at: usize, rip: usize, rsp: usize) {
             // least the word there (a return address or a pushed register).
             unsafe { (rsp as *const usize).read() }
         };
-        count_writer(rip, from, owned);
+        count_writer(rip, from, owned, untold_first);
     } else if piece as u32 != thread() {
         FAULTS[ANOTHER].fetch_add(1, Relaxed);
     }
@@ -711,6 +855,26 @@ pub(crate) fn asking(start: usize, end: usize) -> Option<Look> {
             before
         })
         .collect();
+    if check() {
+        // The marked writers' parts (`victory_loader::alloc_sites`'s
+        // `LISTS`, port #2's record stores): noted at this asking, as a
+        // piece handed out now is (`=1` tells them at its asking, `journaled`).
+        let mut n = 0;
+        for k in first..last {
+            let marked = take_marks(&m.marked[2 * k..2 * k + 2]);
+            if marked == 0 {
+                continue;
+            }
+            n += u64::from(marked.count_ones());
+            for (i, part) in m.parts[k * PARTS..(k + 1) * PARTS].iter().enumerate() {
+                if marked >> i & 1 != 0 {
+                    part.fetch_max(seq, SeqCst);
+                }
+            }
+            m.last[k].fetch_max(seq, SeqCst);
+        }
+        MARKED[1].fetch_add(n, Relaxed);
+    }
     Some(Look { first, before, rings })
 }
 
@@ -727,6 +891,7 @@ pub(crate) fn asked(look: Look, written: &[usize]) {
     let mut changed = [0u64; 3];
     let mut changed_owned = [0u64; 3];
     let mut untold = [0u64; 3];
+    let mut next = [0u64; 3];
     let mut looks = [0u64; 6];
     let mut now: Vec<u8> = Vec::new();
     for &block in written {
@@ -767,9 +932,11 @@ pub(crate) fn asked(look: Look, written: &[usize]) {
                         // Told at this asking by `=1`, from its `keep`-th
                         // last asking on?
                         let part = m.parts[k * PARTS + p * PIECE / PART].load(SeqCst);
-                        for (n, keep) in untold.iter_mut().zip(KEEPS) {
+                        // (Or at the next, marked since this asking took the marks.)
+                        let later = peek_marks(&m.marked[2 * k..2 * k + 2]) >> (p * PIECE / PART) & 1 != 0;
+                        for ((n, at_next), keep) in untold.iter_mut().zip(next.iter_mut()).zip(KEEPS) {
                             if !told(part, since(rings, keep)) {
-                                *n += 1;
+                                *if later { at_next } else { n } += 1;
                             }
                         }
                     }
@@ -787,6 +954,9 @@ pub(crate) fn asked(look: Look, written: &[usize]) {
         sum.fetch_add(n, Relaxed);
     }
     for (sum, n) in CHANGED_UNTOLD.iter().zip(untold) {
+        sum.fetch_add(n, Relaxed);
+    }
+    for (sum, n) in CHANGED_NEXT.iter().zip(next) {
         sum.fetch_add(n, Relaxed);
     }
     for (sum, n) in LOOKS.iter().zip(looks).skip(1) {
@@ -808,22 +978,25 @@ fn writers() -> String {
             format!("{rip:#x}")
         }
     };
-    let mut by: Vec<(usize, u64, usize, u64)> = WRITER_AT
+    let mut by: Vec<(usize, u64, usize, u64, u64)> = WRITER_AT
         .iter()
         .zip(&WRITER_N)
         .zip(&WRITER_FROM)
         .zip(&WRITER_OWNED)
-        .map(|(((at, n), from), owned)| (at.load(Relaxed), n.load(Relaxed), from.load(Relaxed), owned.load(Relaxed)))
-        .filter(|&(at, n, _, _)| at != 0 && n != 0)
+        .zip(&WRITER_UNTOLD)
+        .map(|((((at, n), from), owned), untold)| {
+            (at.load(Relaxed), n.load(Relaxed), from.load(Relaxed), owned.load(Relaxed), untold.load(Relaxed))
+        })
+        .filter(|&(at, n, ..)| at != 0 && n != 0)
         .collect();
-    by.sort_unstable_by_key(|&(_, n, _, _)| std::cmp::Reverse(n));
+    by.sort_unstable_by_key(|&(_, n, ..)| std::cmp::Reverse(n));
     let mut out: Vec<String> = by
         .iter()
         .take(10)
-        .map(|&(rip, n, from, owned)| {
+        .map(|&(rip, n, from, owned, untold)| {
             let mut one = format!("{} {n}", name(rip));
             if owned != 0 {
-                one.push_str(&format!(" ({owned} in the allocator's blocks)"));
+                one.push_str(&format!(" ({owned} in the allocator's blocks, {untold} untold with KEEP=1)"));
             }
             if from != 0 {
                 one.push_str(&format!(" ([rsp] {})", name(from)));
@@ -863,32 +1036,39 @@ pub(crate) fn line(frames: f64) {
     let bytes = take(&BYTES);
     let outside = take(&OUTSIDE);
     let ours = take(&OURS);
+    let copies = take(&COPIED);
+    let guards = GUARDS.each_ref().map(take);
     let faults = FAULTS.each_ref().map(take);
     let faults_owned = FAULTS_OWNED.each_ref().map(take);
     let changed = CHANGED.each_ref().map(take);
     let changed_owned = CHANGED_OWNED.each_ref().map(take);
     let faults_untold = FAULTS_UNTOLD.each_ref().map(take);
     let changed_untold = CHANGED_UNTOLD.each_ref().map(take);
+    let changed_next = CHANGED_NEXT.each_ref().map(take);
     let looks = LOOKS.each_ref().map(take);
     let journal = JOURNAL.each_ref().map(take);
+    let marked = MARKED.each_ref().map(take);
     let big = LARGE.each_ref().map(take);
     let owned = OWNED.load(Relaxed);
     let how = if trusted() {
         format!(
-            "trusted, keep {}: {:.1} journal askings looked at {:.1} of the allocator's blocks and told {:.0} 4 KiB parts written ({:.2} MB), \
-             {:.2} blocks whole",
+            "trusted, keep {}: {:.1} journal askings looked at {:.1} of the allocator's blocks and told {:.0} 4 KiB parts written ({:.2} MB; \
+             {:.0} by their marks alone), {:.2} blocks whole",
             keep(),
             journal[0],
             journal[3],
             journal[1],
             journal[1] * PART as f64 / (1 << 20) as f64,
+            marked[0],
             journal[2]
         )
     } else {
         format!(
             "a check: at {:.1} askings of the heap, {:.1} written blocks compared ({:.1} first looks, {:.1} with shaders' writes kept, \
              {:.1} not read or busy), {:.3} ms: changed 64-byte pieces {:.0} on time, {:.2} late, {:.2} missed \
-             (in the allocator's blocks {:.0}, {:.2}, {:.2}; =1 would not tell {:.2} of them with KEEP=1, {:.2} with 2, {:.2} with 4)",
+             (in the allocator's blocks {:.0}, {:.2}, {:.2}; =1 would not tell {:.2} of them with KEEP=1, {:.2} with 2, {:.2} with 4, \
+             and {:.2}, {:.2}, {:.2} more only at the next asking, marked after this one took the marks); \
+             {:.0} parts marked by the title's writers",
             looks[0],
             looks[1],
             looks[2],
@@ -903,13 +1083,18 @@ pub(crate) fn line(frames: f64) {
             changed_owned[2],
             changed_untold[0],
             changed_untold[1],
-            changed_untold[2]
+            changed_untold[2],
+            changed_next[0],
+            changed_next[1],
+            changed_next[2],
+            marked[1]
         )
     };
     tracing::info!(
         "frame allocator journal (VICTORY_ALLOC_JOURNAL={mode}, {how}) per frame: {:.0} pieces handed out ({:.0} main, {:.0} sibling, \
          {:.0} 16-byte, {:.0} chunk nodes), {:.2} MB of them in the view heap, {:.0} pieces outside it, {:.1} of 4 KiB or more ({:.2} MB; \
-         {:.1} held guarded, VICTORY_ALLOC_JOURNAL_LARGE_KB={}), {:.0} writes of our own calls noted; \
+         {:.1} held guarded, VICTORY_ALLOC_JOURNAL_LARGE_KB={}), {:.0} writes of our own calls and {:.0} title copies noted; \
+         the guards' askings of the heap {:.1} in {:.2} ms, {:.1} questions to Windows whether it is a view in {:.3} ms; \
          {owned} of the heap's {} blocks are the allocator's; the guards' first writes in the heap: {:.1} on time ({:.1} of them by another \
          thread), {:.2} late, {:.2} missed (in the allocator's blocks {:.1}, {:.2}, {:.2}; =1 would not tell {:.2} of them with KEEP=1, \
          {:.2} with 2, {:.2} with 4); late or missed writers since the start: {}",
@@ -925,6 +1110,11 @@ pub(crate) fn line(frames: f64) {
         big[2],
         large() >> 10,
         ours,
+        copies,
+        guards[0],
+        guards[1] / 1e6,
+        guards[2],
+        guards[3] / 1e6,
         m.blocks,
         faults[0],
         faults[ANOTHER],
@@ -1008,9 +1198,9 @@ mod tests {
     #[test]
     fn writers_fill_the_table_once_each() {
         // (Addresses no other test of this module counts.)
-        count_writer(0x7f00_0000_1234, 0, false);
-        count_writer(0x7f00_0000_1234, 0x7f00_0000_9abc, true);
-        count_writer(0x7f00_0000_5678, 0, false);
+        count_writer(0x7f00_0000_1234, 0, false, false);
+        count_writer(0x7f00_0000_1234, 0x7f00_0000_9abc, true, true);
+        count_writer(0x7f00_0000_5678, 0, false, false);
         let n = |rip: usize| WRITER_AT.iter().zip(&WRITER_N).find(|(at, _)| at.load(Relaxed) == rip).map(|(_, n)| n.load(Relaxed));
         assert_eq!(n(0x7f00_0000_1234), Some(2));
         assert_eq!(n(0x7f00_0000_5678), Some(1));
@@ -1020,5 +1210,21 @@ mod tests {
         let owned = |rip: usize| WRITER_AT.iter().zip(&WRITER_OWNED).find(|(at, _)| at.load(Relaxed) == rip).map(|(_, o)| o.load(Relaxed));
         assert_eq!(owned(0x7f00_0000_1234), Some(1));
         assert_eq!(owned(0x7f00_0000_5678), Some(0));
+        let untold = |rip: usize| WRITER_AT.iter().zip(&WRITER_UNTOLD).find(|(at, _)| at.load(Relaxed) == rip).map(|(_, u)| u.load(Relaxed));
+        assert_eq!(untold(0x7f00_0000_1234), Some(1));
+        assert_eq!(untold(0x7f00_0000_5678), Some(0));
+    }
+
+    #[test]
+    fn marks_are_taken_once_a_bit_a_part() {
+        let words = [AtomicU64::new(0), AtomicU64::new(0)];
+        // Parts 0, 7 and 9 marked as the stubs mark: a byte each.
+        words[0].store(u64::from_le_bytes([1, 0, 0, 0, 0, 0, 0, 1]), Relaxed);
+        words[1].store(u64::from_le_bytes([0, 1, 0, 0, 0, 0, 0, 0]), Relaxed);
+        assert_eq!(peek_marks(&words), 1 | 1 << 7 | 1 << 9);
+        assert_eq!(take_marks(&words), 1 | 1 << 7 | 1 << 9);
+        assert_eq!(take_marks(&words), 0);
+        assert_eq!(peek_marks(&words), 0);
+        assert!(words.iter().all(|w| w.load(Relaxed) == 0));
     }
 }

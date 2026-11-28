@@ -6056,6 +6056,8 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // `VICTORY_DELAY_SUBMIT_US` (a causal probe, off): more work of this thread's, on purpose.
+        crate::delay::submit();
         // Under that lock, and only there, the journal's one asking is stood
         // and ended (`crate::watch::in_submission`).
         let _asking = crate::watch::in_submission();

@@ -214,18 +214,27 @@ pub fn run(
     // title's frame allocator tells the layer each piece it hands out.
     #[cfg(windows)]
     if execute && victory_hle::port_alloc::on() {
-        use victory_loader::alloc_sites::{Hooked, NODES, SITES, apply, apply_nodes};
+        use victory_loader::alloc_sites::{Hooked, LISTS, NODES, SITES, apply, apply_marks, apply_nodes};
         let size = image.info().size_of_image as usize;
         let noted = victory_hle::port_alloc::noted_address();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
-        // function called is ours, a static one.
-        let (done, nodes) = unsafe { (apply(image.base(), size, noted, &SITES), apply_nodes(image.base(), size, noted, &NODES)) };
+        // function called is ours, a static one, as are the cells.
+        let (done, nodes, lists) = unsafe {
+            (
+                apply(image.base(), size, noted, &SITES),
+                apply_nodes(image.base(), size, noted, &NODES),
+                apply_marks(image.base(), size, victory_hle::port_alloc::cells_address(), &LISTS),
+            )
+        };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         let nodes_patched = nodes.iter().filter(|d| **d == Hooked::Done).count();
+        let lists_patched = lists.iter().filter(|d| **d == Hooked::Done).count();
         println!(
-            "frame allocator journal: {patched} of {} entries and {nodes_patched} of {} chunk-node stores of the title's frame allocator patched",
+            "frame allocator journal: {patched} of {} entries, {nodes_patched} of {} chunk-node stores and {lists_patched} of {} list \
+             writers of the title patched",
             SITES.len(),
-            NODES.len()
+            NODES.len(),
+            LISTS.len()
         );
         victory_hle::port_alloc::hooked(image.base(), size, patched + nodes_patched);
     }

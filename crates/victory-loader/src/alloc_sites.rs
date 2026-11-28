@@ -88,6 +88,203 @@ pub const NODES: [Node; 1] = [Node {
     ],
 }];
 
+/// A writer of the title's to mark: a store of records into a piece handed
+/// out earlier, at an asking before (the per-thread lists' leaf +0x325b4f0
+/// and +0x399ca0, and a copy of a whole table in +0x4d9efd0, whose writes
+/// `VICTORY_ALLOC_JOURNAL=2` found late in the allocator's blocks: run 118). The window's offset in the image and its
+/// bytes; the stores' offset in it and their length; how many bytes the jump
+/// takes over (the stores, and a `jmp` after them if any); where our code
+/// goes back to (an image offset) and the bytes expected there (none: the
+/// window's own, after the stores); `lea rax, [..]` of the record's first
+/// byte, and its length. The stores address by registers only, the flags are
+/// set again before they are read after them (checked as part of the bytes),
+/// and nothing jumps inside the bytes taken over.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub window: usize,
+    pub bytes: &'static [u8],
+    pub store: usize,
+    pub stores: usize,
+    pub len: usize,
+    pub back: usize,
+    pub then: &'static [u8],
+    pub lea: &'static [u8],
+    pub span: u8,
+}
+
+/// The list writers (game_scarlett_master.exe 1.0.2.1, image offsets).
+pub const LISTS: [Mark; 6] = [
+    // +0x325b4f0, a 48-byte record at [rsi]: three `vmovaps`, then a `jmp` to
+    // +0x325bc8f, whose `xor r10d, r10d` sets the flags.
+    Mark {
+        window: 0x325bbf3,
+        bytes: &[
+            0xc4, 0xe3, 0x69, 0x21, 0xcb, 0xb0, 0xc5, 0xf8, 0x29, 0x06, 0xc5, 0xf8, 0x29, 0x66, 0x10, 0xc5, 0xf8, 0x29, 0x4e, 0x20, 0xe9,
+            0x83, 0x00, 0x00, 0x00,
+        ],
+        store: 6,
+        stores: 14,
+        len: 19,
+        back: 0x325bc8f,
+        then: &[0x45, 0x31, 0xd2],
+        lea: &[0x48, 0x8d, 0x06],
+        span: 48,
+    },
+    // The same leaf, 12 bytes of a record at [rcx+r8*8]: three `mov`s; then
+    // `mov`s and a `shl` that sets the flags.
+    Mark {
+        window: 0x325bd69,
+        bytes: &[
+            0x44, 0x09, 0xcb, 0x42, 0x89, 0x1c, 0xc1, 0x46, 0x89, 0x54, 0xc1, 0x04, 0x42, 0xc7, 0x44, 0xc1, 0x08, 0x00, 0x00, 0x00, 0x00,
+            0x41, 0x89, 0xf2, 0x44, 0x89, 0xdb, 0x44, 0x8b, 0x88, 0xa8, 0x08, 0x00, 0x00, 0x41, 0xc1, 0xe2, 0x14,
+        ],
+        store: 3,
+        stores: 18,
+        len: 18,
+        back: 0x325bd7e,
+        then: &[],
+        lea: &[0x4a, 0x8d, 0x04, 0xc1],
+        span: 12,
+    },
+    // The same leaf, a 24-byte record at [r9] in a loop: six `mov`s; then
+    // `add r9, 0x18` sets the flags.
+    Mark {
+        window: 0x325bef5,
+        bytes: &[
+            0x09, 0xd9, 0x41, 0x89, 0x09, 0x45, 0x89, 0x61, 0x04, 0x45, 0x89, 0x79, 0x08, 0x45, 0x89, 0x51, 0x0c, 0x45, 0x89, 0x41, 0x10,
+            0x41, 0x89, 0x41, 0x14, 0x49, 0x83, 0xc1, 0x18,
+        ],
+        store: 2,
+        stores: 23,
+        len: 23,
+        back: 0x325bf0e,
+        then: &[],
+        lea: &[0x49, 0x8d, 0x01],
+        span: 24,
+    },
+    // +0x399ca0, a 44-byte header at [r15]: four `mov`s; then two `mov`s and
+    // a `test` that sets the flags.
+    Mark {
+        window: 0x399c96,
+        bytes: &[
+            0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x89, 0x17, 0x49, 0x89, 0x47, 0x04, 0x45, 0x89, 0x47, 0x20,
+            0x49, 0x89, 0x47, 0x24, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x89, 0xf0, 0x08, 0x00, 0x00, 0x48, 0x85, 0xc9,
+        ],
+        store: 10,
+        stores: 15,
+        len: 15,
+        back: 0x399caf,
+        then: &[],
+        lea: &[0x49, 0x8d, 0x07],
+        span: 44,
+    },
+    // +0x325b4f0 again, a 48-byte record at [rdx+rax]: three `vmovaps`; then
+    // `mov rdx, r8` and the `xor r10d, r10d` that sets the flags.
+    Mark {
+        window: 0x325bc77,
+        bytes: &[
+            0xc5, 0xd8, 0x5c, 0xc0, 0xc5, 0xf8, 0x29, 0x0c, 0x02, 0xc5, 0xf8, 0x29, 0x54, 0x02, 0x10, 0xc5, 0xf8, 0x29, 0x44, 0x02, 0x20,
+            0x4c, 0x89, 0xc2, 0x45, 0x31, 0xd2,
+        ],
+        store: 4,
+        stores: 17,
+        len: 17,
+        back: 0x325bc8c,
+        then: &[],
+        lea: &[0x48, 0x8d, 0x04, 0x02],
+        span: 48,
+    },
+    // +0x4d9efd0 (port 2's graphics table filler), 128 bytes of a table at
+    // [rbx] at once: four `vmovups` of `ymm`, which are not of the record
+    // stores' shape; then three `mov`s and the `xor r9d, r9d` that sets the
+    // flags.
+    Mark {
+        window: 0x4d9f258,
+        bytes: &[
+            0xc4, 0xc1, 0x7c, 0x10, 0x5c, 0x24, 0x60, 0xc5, 0xfc, 0x11, 0x5b, 0x60, 0xc5, 0xfc, 0x11, 0x53, 0x40, 0xc5, 0xfc, 0x11, 0x4b,
+            0x20, 0xc5, 0xfc, 0x11, 0x03, 0x4c, 0x89, 0xf9, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xd8, 0x45, 0x31, 0xc9,
+        ],
+        store: 7,
+        stores: 19,
+        len: 19,
+        back: 0x4d9f272,
+        then: &[],
+        lea: &[0x48, 0x8d, 0x03],
+        span: 128,
+    },
+];
+
+/// Our code for the writer `mark` of the image at `base`, at `to`: its
+/// stores, then, if the record lies in the heap the cells at `cells` name
+/// (`victory-gpu`'s `port_alloc::Cells`: first byte, length, map), the
+/// marks of its first and last bytes' parts; back to `back`. `rax` and
+/// `rdx` are put back, the flags are not (dead there, see [`Mark`]).
+fn mark_code(mark: &Mark, to: usize, base: usize, cells: usize) -> Option<Vec<u8>> {
+    if !(1..=128).contains(&mark.span) {
+        return None;
+    }
+    let mut out = mark.bytes.get(mark.store..mark.store + mark.stores)?.to_vec();
+    out.extend([0x50, 0x52]); // push rax ; push rdx
+    out.extend(mark.lea); // lea rax, [the record]
+    out.extend([0x48, 0xba]); // mov rdx, cells
+    out.extend((cells as u64).to_le_bytes());
+    out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
+    out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
+    out.extend([0x73, 0x1a]); // jae past the marks
+    out.extend([0x48, 0x8b, 0x52, 0x10]); // mov rdx, [rdx+16]: the map
+    out.push(0x50); // push rax
+    out.extend([0x48, 0xc1, 0xe8, 0x0c]); // shr rax, 12: the first byte's part
+    out.extend([0xc6, 0x04, 0x02, 0x01]); // mov byte [rdx+rax], 1
+    out.push(0x58); // pop rax
+    out.extend([0x48, 0x83, 0xc0, mark.span - 1]); // add rax, span - 1
+    out.extend([0x48, 0xc1, 0xe8, 0x0c]); // shr rax, 12: the last byte's
+    out.extend([0xc6, 0x04, 0x02, 0x01]); // mov byte [rdx+rax], 1
+    out.extend([0x5a, 0x58]); // pop rdx ; pop rax
+    let back = crate::console_insn::jump(to + out.len(), base + mark.back)?;
+    out.extend(back);
+    Some(out)
+}
+
+/// Hooks the writers `marks` in the image of `size` bytes at `base`; our
+/// code reads the cells at `cells` (24 bytes). What became of each, said in
+/// the log too.
+///
+/// # Safety
+/// As [`apply`]; `cells` stays valid for as long as the image runs.
+pub unsafe fn apply_marks(base: usize, size: usize, cells: usize, marks: &[Mark]) -> Vec<Hooked> {
+    let mut room: Room = None;
+    let mut out = Vec::new();
+    for mark in marks {
+        let done = (|| {
+            if mark.window.checked_add(mark.bytes.len()).is_none_or(|end| end > size)
+                || mark.back.checked_add(mark.then.len()).is_none_or(|end| end > size)
+                || mark.store + mark.len.max(mark.stores) > mark.bytes.len()
+                || mark.len < 5
+            {
+                return Hooked::Failed("outside the image");
+            }
+            let window = base + mark.window;
+            // SAFETY: inside the mapped image (checked above).
+            let (there, then) = unsafe {
+                (
+                    std::slice::from_raw_parts(window as *const u8, mark.bytes.len()),
+                    std::slice::from_raw_parts((base + mark.back) as *const u8, mark.then.len()),
+                )
+            };
+            if there != mark.bytes || then != mark.then {
+                return Hooked::Differs;
+            }
+            let at = window + mark.store;
+            // SAFETY: the stores, in the mapped image (checked above), which
+            // nothing runs yet.
+            unsafe { place(&mut room, at, mark.len, |to| mark_code(mark, to, base, cells)) }
+        })();
+        say("a list's record stores (marked)", mark.window + mark.store, done);
+        out.push(done);
+    }
+    out
+}
+
 /// The 16 bytes expected at a stub: `add rcx, add`, `jmp routine`, 4 bytes
 /// of `int3`. `None` if the routine is out of a jump's reach.
 fn stub_bytes(site: &Site) -> Option<[u8; 16]> {
@@ -443,6 +640,92 @@ mod tests {
             assert_eq!(SEEN_NODE[2].load(Relaxed), 24);
             assert_eq!(SEEN_NODE[3].load(Relaxed), SITES.len() as u64);
             assert_eq!(SEEN_NODE[4].load(Relaxed), chunk.as_ptr() as u64, "the chunk's first byte");
+        }
+    }
+
+    /// Each list writer: the bytes taken over are its stores, and a `jmp` to
+    /// where our code goes back if they are more; its `lea` is of the first
+    /// store's base register.
+    #[test]
+    fn the_list_writers_take_their_stores() {
+        for m in &LISTS {
+            assert!(m.len >= 5 && m.stores <= m.len && m.store + m.len <= m.bytes.len());
+            if m.stores < m.len {
+                let jmp = &m.bytes[m.store + m.stores..m.store + m.len];
+                assert_eq!((jmp[0], jmp.len()), (0xe9, 5));
+                let rel = i32::from_le_bytes([jmp[1], jmp[2], jmp[3], jmp[4]]);
+                assert_eq!((m.window + m.store + m.len) as i64 + i64::from(rel), m.back as i64);
+            } else {
+                assert_eq!(m.back, m.window + m.store + m.len);
+                assert!(m.then.is_empty());
+            }
+        }
+        // The base registers: rsi, rcx (r8 the index), r9, r15, rdx (rax the
+        // index), rbx.
+        assert_eq!(LISTS[0].lea, &[0x48, 0x8d, 0x06]);
+        assert_eq!(LISTS[1].lea, &[0x4a, 0x8d, 0x04, 0xc1]);
+        assert_eq!(LISTS[2].lea, &[0x49, 0x8d, 0x01]);
+        assert_eq!(LISTS[3].lea, &[0x49, 0x8d, 0x07]);
+        assert_eq!(LISTS[4].lea, &[0x48, 0x8d, 0x04, 0x02]);
+        assert_eq!(LISTS[5].lea, &[0x48, 0x8d, 0x03]);
+    }
+
+    /// A writer of a test's (`fn(record, value) -> value`: `mov [rsi], eax` ;
+    /// `mov [rsi+0x2c], eax` ; `pop rsi` ; `ret`), hooked and run: the record
+    /// is written as before, `rax` comes back, and the parts of its first and
+    /// last bytes are marked when it lies in the heap the cells name, not
+    /// otherwise.
+    #[test]
+    fn a_marked_writer_writes_and_marks_its_parts() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc};
+        type F = unsafe extern "system" fn(usize, u32) -> u64;
+        #[repr(C)]
+        struct Cells {
+            base: usize,
+            len: usize,
+            map: *mut u8,
+        }
+        // push rsi ; mov rsi, rcx ; mov eax, edx
+        let head: [u8; 6] = [0x56, 0x48, 0x89, 0xce, 0x89, 0xd0];
+        static BYTES: [u8; 7] = [0x89, 0x06, 0x89, 0x46, 0x2c, 0x5e, 0xc3];
+        // SAFETY: fresh memory for code and data, changed before it runs again.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            let heap = VirtualAlloc(std::ptr::null(), 0x30000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(place != 0 && heap != 0);
+            let window = 0x100;
+            std::ptr::copy_nonoverlapping(head.as_ptr(), (place + window - head.len()) as *mut u8, head.len());
+            std::ptr::copy_nonoverlapping(BYTES.as_ptr(), (place + window) as *mut u8, BYTES.len());
+            let mark = Mark { window, bytes: &BYTES, store: 0, stores: 5, len: 5, back: window + 5, then: &[], lea: &[0x48, 0x8d, 0x06], span: 48 };
+            // The heap: two blocks from 0x10000 into the memory.
+            let mut map = vec![0u8; 2 * 16 + 16];
+            let cells = Box::new(Cells { base: heap + 0x10000, len: 0x20000, map: map.as_mut_ptr() });
+            assert_eq!(apply_marks(place, 0x10000, &raw const *cells as usize, &[mark]), [Hooked::Done]);
+            assert_eq!(*((place + window) as *const u8), 0xe9);
+            let run = std::mem::transmute::<usize, F>(place + window - head.len());
+            // Across parts 1 and 2 of the heap.
+            let record = heap + 0x10000 + 0x1ff0;
+            assert_eq!(run(record, 0x5eed_f00d), 0x5eed_f00d);
+            assert_eq!(*(record as *const u32), 0x5eed_f00d);
+            assert_eq!(*((record + 0x2c) as *const u32), 0x5eed_f00d);
+            assert_eq!((map[1], map[2]), (1, 1));
+            assert_eq!(map.iter().filter(|&&b| b != 0).count(), 2);
+            // Before the heap: written, not marked.
+            map.fill(0);
+            let below = heap + 0x100;
+            assert_eq!(run(below, 7), 7);
+            assert_eq!(*(below as *const u32), 7);
+            assert!(map.iter().all(|&b| b == 0));
+            // No heap yet (length 0): not marked.
+            let none = Box::new(Cells { base: 0, len: 0, map: map.as_mut_ptr() });
+            let again = Mark { window: 0x200, back: 0x205, ..mark };
+            std::ptr::copy_nonoverlapping(head.as_ptr(), (place + 0x200 - head.len()) as *mut u8, head.len());
+            std::ptr::copy_nonoverlapping(BYTES.as_ptr(), (place + 0x200) as *mut u8, BYTES.len());
+            assert_eq!(apply_marks(place, 0x10000, &raw const *none as usize, &[again]), [Hooked::Done]);
+            let run = std::mem::transmute::<usize, F>(place + 0x200 - head.len());
+            assert_eq!(run(record, 9), 9);
+            assert!(map.iter().all(|&b| b == 0));
+            drop((cells, none));
         }
     }
 

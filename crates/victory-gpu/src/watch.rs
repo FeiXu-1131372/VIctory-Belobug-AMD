@@ -3086,7 +3086,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // counted before they are looked at, and its written ones are compared
     // with their bytes at the last asking after.
     let look = crate::port_alloc::asking(start, end);
+    // (Its time, for the journal's line, when it takes blocks of the heap.)
+    let begun = look.is_some().then(std::time::Instant::now);
     let written = guard_blocks(start, end);
+    if let Some(begun) = begun {
+        crate::port_alloc::guarded(begun.elapsed());
+    }
     if let (Some(look), Some(written)) = (look, written.as_deref()) {
         crate::port_alloc::asked(look, written);
     }
@@ -3105,13 +3110,26 @@ fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
-        });
-    if !known && !is_view(start, end) {
-        return None;
+        && (PROTECTED.any(first, first + 1)
+            // (A block of the view heap that the frame allocator's journal
+            // answers for, `VICTORY_ALLOC_JOURNAL=1`: open for good, so not
+            // the guards', and a view all the same. Asked, the question
+            // walks its open pages: the suspect of run 110's guard time,
+            // which the journal's line now counts.)
+            || crate::port_alloc::trusts(first)
+            || {
+                // (Renderer port #6: shared, a look only.)
+                let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
+                if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            });
+    if !known {
+        let asked = std::time::Instant::now();
+        let view = is_view(start, end);
+        // (Counted in the journal's line when it is of the heap.)
+        crate::port_alloc::viewed(start, asked.elapsed());
+        if !view {
+            return None;
+        }
     }
     install();
     // The holes that an ordinary commit may have filled, with no word of the

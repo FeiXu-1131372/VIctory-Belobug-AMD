@@ -38,6 +38,72 @@ thread_local! {
     static WRITABLE: Cell<([(usize, usize); 4], u32)> = const { Cell::new(([(0, 0); 4], 0)) };
     /// Faulting addresses and the code bytes found readable there, newest first.
     static CODE: Cell<[(usize, usize); 8]> = const { Cell::new([(0, 0); 8]) };
+    /// The address this thread's last `monitorx` named and the 8 bytes there then
+    /// ([`waits_sleep`]).
+    static MONITORED: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+}
+
+/// Whether `monitorx` and `mwaitx` stay faulting, and `mwaitx` sleeps until the 8 bytes at the
+/// address its thread's `monitorx` named change, or 2 ms (`VICTORY_THROTTLE_WAIT=1`; off by
+/// default, not measured yet). Our bottom-of-pipe writes wake it (`victory-gpu`, `Written::write`,
+/// which reads the same switch, bumps [`victory_core::LANDED`] and wakes its sleepers): it then
+/// looks at the bytes again, wherever in their line the write was.
+///
+/// The title has one such pair, in its frame throttle (run 107: one `monitorx` place and one
+/// `mwaitx` place in the whole run). It keeps two frames in flight and, with two out, waits for
+/// the older one's counter, which our bottom-of-pipe write sets when that frame has landed.
+/// Replaced by no-ops ([`patches_waits`]), the loop spins on `pause` and `Sleep(0)`: about 0.7
+/// of a logical processor (run 84's profile), on a core whose other half runs our threads. With
+/// this, a pass costs two exceptions and the thread sleeps between them. The 2 ms are a guard
+/// for a counter that some other write sets: the title looks again after each wait.
+fn waits_sleep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THROTTLE_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Waits that slept ([`waits_sleep`]), and of them those that ended because the value
+/// changed, and their microseconds, since the start.
+static SLEPT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `monitorx` and `mwaitx` with [`waits_sleep`]: `monitorx` notes the address in `rax` and
+/// its 8 bytes, and `mwaitx` sleeps while they are what was noted.
+fn wait_sleeping(what: ConsoleOnly, ctx: &CONTEXT) {
+    use windows_sys::Win32::System::Threading::WaitOnAddress;
+    match what {
+        ConsoleOnly::Monitorx => {
+            let at = ctx.Rax as usize;
+            let noted = readable(at, 8).then(|| {
+                // SAFETY: 8 committed, readable bytes.
+                (at, unsafe { std::ptr::read_volatile(at as *const u64) })
+            });
+            MONITORED.with(|m| m.set(noted));
+        }
+        ConsoleOnly::Mwaitx => {
+            let Some((at, noted)) = MONITORED.with(Cell::take) else {
+                std::hint::spin_loop();
+                return;
+            };
+            let start = std::time::Instant::now();
+            // The count first, then the bytes: a write after this look bumps the count after
+            // its store, and the wait then does not sleep, or is woken.
+            let count = victory_core::LANDED.load(std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: the address was readable at the `monitorx`; the title's memory stays
+            // mapped while its threads wait on it.
+            if unsafe { std::ptr::read_volatile(at as *const u64) } != noted {
+                return;
+            }
+            // SAFETY: a static's address and a local's, 4 bytes each; it sleeps only while
+            // the count is still `count`.
+            unsafe { WaitOnAddress(std::ptr::from_ref(&victory_core::LANDED).cast(), std::ptr::from_ref(&count).cast(), 4, 2) };
+            SLEPT[0].fetch_add(1, Relaxed);
+            // SAFETY: as above.
+            if unsafe { std::ptr::read_volatile(at as *const u64) } != noted {
+                SLEPT[1].fetch_add(1, Relaxed);
+            }
+            SLEPT[2].fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        }
+        _ => {}
+    }
 }
 
 /// Instructions emulated, the times Windows was asked about memory for them, and the bytes
@@ -296,6 +362,17 @@ mod sites {
             PATCHED.load(Relaxed),
             top.join(", ")
         );
+        if super::waits_sleep() {
+            let [waits, changed, micros] = super::SLEPT.each_ref().map(|n| n.swap(0, Relaxed));
+            tracing::info!(
+                "title waits on memory that slept (VICTORY_THROTTLE_WAIT), a second: {:.0}, {:.0} of them ended by a change; \
+                 {:.1} ms asleep a second, {:.0} us a wait",
+                waits as f64 / seconds,
+                changed as f64 / seconds,
+                micros as f64 / 1e3 / seconds,
+                micros as f64 / waits.max(1) as f64
+            );
+        }
     }
 }
 
@@ -407,6 +484,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 }
             }
         }
+        ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx if waits_sleep() => wait_sleeping(what, ctx),
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
             if len == 3

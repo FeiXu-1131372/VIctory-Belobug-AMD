@@ -16,7 +16,8 @@
 //! Each store becomes a jump to code of ours that does the store, then, if
 //! the address lies in the heap `victory-gpu` names in [`Marks`], sets the
 //! slot's byte in a map of slots and its 4 KiB chunk's byte in a map of
-//! chunks, and jumps back. The flags are clobbered: at every site the next
+//! chunks (and in the frame allocator journal's map of marks, if
+//! `victory-gpu` gave one: `VICTORY_ALLOC_JOURNAL`), and jumps back. The flags are clobbered: at every site the next
 //! instructions are a `movzx` and a `cmp`, which sets them before any use
 //! (checked as part of the original bytes). Every register is put back.
 //!
@@ -26,8 +27,9 @@
 
 /// The cells the stubs read, `#[repr(C)]` in `victory-gpu`: the heap's first
 /// byte, its length in bytes (0: none, nothing is marked), the map of slots
-/// (a byte each), the map of chunks (a byte for 128 slots).
-pub const MARKS_LEN: usize = 32;
+/// (a byte each), the map of chunks (a byte for 128 slots), the frame
+/// allocator journal's map of marks for the chunks (a byte each; null: none).
+pub const MARKS_LEN: usize = 40;
 
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
@@ -93,12 +95,16 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend((marks as u64).to_le_bytes());
     out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
     out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
-    out.extend([0x73, 0x18]); // jae past the marks
+    out.extend([0x73, 0x25]); // jae past the marks
     out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the slot
     out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
     out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: the chunk
     out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
+    out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+    out.extend([0x48, 0x8b, 0x4a, 0x20]); // mov rcx, [rdx+32]: the journal's marks
+    out.extend([0x48, 0x85, 0xc9]); // test rcx, rcx
+    out.extend([0x74, 0x04]); // jz past
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
     out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
     let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
@@ -217,6 +223,7 @@ mod tests {
         len: u64,
         slots: *mut u8,
         chunks: *mut u8,
+        touched: *mut u8,
     }
 
     /// Each site's window in code of a test's, twice, one copy hooked, both
@@ -270,7 +277,14 @@ mod tests {
                 let heap = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
                 let scratch = [0u8; 64];
                 let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
-                let marks = Box::new(Marks { start: heap as u64 + 0x2000, len: 0x8000, slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() });
+                let mut touched = vec![0u8; 0x8000 / 4096];
+                let marks = Box::new(Marks {
+                    start: heap as u64 + 0x2000,
+                    len: 0x8000,
+                    slots: slots.as_mut_ptr(),
+                    chunks: chunks.as_mut_ptr(),
+                    touched: touched.as_mut_ptr(),
+                });
                 let mine = [Site { window: 0x1100, ..*site }];
                 assert_eq!(apply(place, 0x10000, &raw const *marks as usize, &mine), [Hooked::Done]);
                 assert_eq!(*((place + 0x1100 + site.store) as *const u8), 0xe9);
@@ -287,13 +301,16 @@ mod tests {
                 assert_eq!(slots[slot], 1);
                 assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 1);
                 assert_eq!(chunks[slot / 128], 1);
+                assert_eq!(touched[slot / 128], 1, "the journal's mark");
+                assert_eq!(touched.iter().filter(|&&b| b != 0).count(), 1);
                 // Before the heap: stored, not marked.
                 slots.fill(0);
                 chunks.fill(0);
+                touched.fill(0);
                 let below = heap.add(0x1000);
                 hooked(0x20, below, record.as_ptr(), scratch.as_ptr().cast_mut());
                 assert_eq!(std::slice::from_raw_parts(below.add(0x20), 32), &record);
-                assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+                assert!(slots.iter().chain(&chunks).chain(&touched).all(|&b| b == 0));
                 drop(marks);
             }
         }

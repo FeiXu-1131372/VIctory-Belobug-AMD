@@ -46,23 +46,43 @@ pub fn on() -> bool {
 
 /// What the patched stores read (`victory_loader::descriptor_sites`,
 /// `MARKS_LEN` bytes): the heap's first byte, its length (0: none), the map
-/// of slots, the map of chunks of [`CHUNK`] slots.
+/// of slots, the map of chunks of [`CHUNK`] slots, and the frame allocator
+/// journal's map of marks for the same chunks (null: none, [`touch`]).
 #[repr(C)]
 pub struct Marks {
     start: AtomicU64,
     len: AtomicU64,
     slots: AtomicPtr<AtomicU8>,
     chunks: AtomicPtr<AtomicU8>,
+    touched: AtomicPtr<AtomicU8>,
 }
 
-const _: () = assert!(size_of::<Marks>() == 32);
+const _: () = assert!(size_of::<Marks>() == 40);
 
 pub static MARKS: Marks = Marks {
     start: AtomicU64::new(0),
     len: AtomicU64::new(0),
     slots: AtomicPtr::new(std::ptr::null_mut()),
     chunks: AtomicPtr::new(std::ptr::null_mut()),
+    touched: AtomicPtr::new(std::ptr::null_mut()),
 };
+
+/// The frame allocator's journal (`crate::port_alloc`) keeps a map of marks
+/// for the heap at `start`, a byte per 4 KiB from `base`, at `map`: the
+/// patched stores mark it too, if that heap is the marked one and lies on a
+/// 4 KiB boundary from `base`. Whether they do. (Never undone but by
+/// [`let_go`]; another heap marked after has none: the journal's maps are of
+/// the first.)
+pub(crate) fn touch(start: u64, base: usize, map: *const AtomicU64) -> bool {
+    // (Held while it is set: the heap does not go meanwhile.)
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(skip) = (start as usize).checked_sub(base).filter(|d| d % 4096 == 0) else { return false };
+    if !adopted.as_ref().is_some_and(|a| a.start == start) {
+        return false;
+    }
+    MARKS.touched.store(map.cast::<AtomicU8>().cast_mut().wrapping_add(skip / 4096), Release);
+    true
+}
 
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
@@ -139,6 +159,9 @@ fn adopt_now(start: u64, count: u32) -> bool {
 pub(crate) fn let_go(start: u64) {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.as_ref().is_some_and(|a| a.start == start) {
+        // (First: a store that still sees the length sees no map of the
+        // journal's, or the one of this heap.)
+        MARKS.touched.store(std::ptr::null_mut(), Release);
         MARKS.len.store(0, Release);
         *adopted = None;
         tracing::info!(start = format_args!("{start:#x}"), "renderer port 2: the marked view heap went");
@@ -491,8 +514,14 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
     // SAFETY: the host's function, noted by `import` before the title ran.
     let real: Copy = unsafe { std::mem::transmute(real) };
+    // The frame allocator's journal (`crate::port_alloc`): a copy into its
+    // heap is noted before and after, as our own calls' writes are (run 109:
+    // the runtime's copy loop, called from here, among the late writers in
+    // the allocator's blocks).
+    crate::port_alloc::copied(to as usize, n);
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
+    crate::port_alloc::copied(to as usize, n);
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
@@ -603,11 +632,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Marks, len), 8);
         assert_eq!(std::mem::offset_of!(Marks, slots), 16);
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
+        assert_eq!(std::mem::offset_of!(Marks, touched), 32);
     }
 
     /// `victory_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
     fn victory_loader_marks_len() -> usize {
-        32
+        40
     }
 
     /// Slots marked as the stores mark them, and by our calls, come out once

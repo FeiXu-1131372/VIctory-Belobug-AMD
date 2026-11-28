@@ -62,6 +62,19 @@ if ((Test-Path $busy) -and -not $Force) {
     # `exit` inside the try skips the finally). Take it over rather than block on it.
     $held = [regex]::Match([string]$who, 'pid (\d+)')
     $alive = $held.Success -and [bool](Get-Process -Id ([int]$held.Groups[1].Value) -ErrorAction SilentlyContinue)
+    # A build's or a warm's lock is often written by a shell that has ended while the
+    # work it guards goes on in another (a warm after a build), so its pid is no proof
+    # that it is stale: such a lock is live for 30 minutes from its time. Only a run's
+    # own lock is judged by its pid alone (00:35, 29 Nov: a run took over a live build).
+    if (-not $alive -and [string]$who -notmatch '^\W*run ') {
+        $since = [regex]::Match([string]$who, 'since (\S+)')
+        if ($since.Success) {
+            try {
+                $age = [datetimeoffset]::Now - [datetimeoffset]::Parse($since.Groups[1].Value)
+                $alive = $age.TotalMinutes -lt 30
+            } catch {}
+        }
+    }
     if ($alive) {
         Write-Host "another run holds $busy ($who)" -ForegroundColor Yellow
         Write-Host 'Ask whoever holds it to stop; -Force starts anyway, beside it: two workloads on the cores, and the figures of both are not clean.' -ForegroundColor Yellow
