@@ -3007,6 +3007,10 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
     }
     crate::watch::landing(at, title.len());
+    // A view the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) is
+    // made one of the host's first: a put there would find nothing and lose
+    // what shaders wrote. (Nothing without the switch.)
+    crate::watch::materialize(at, title.len());
     put_changed_raw(at, title, merged)
 }
 

@@ -1957,6 +1957,41 @@ active lanes where ours takes the lane's number) is equal while the base is take
 equal (lane-base preambles, size queries placed elsewhere, six with other branch layouts). Left: the pixel
 programs, and what the programs are given rather than how they are translated.
 
+### Soft views: the title's mappings kept in our books (`[softviews-1129]`, opus-innovator's port, 174 against 170)
+
+`VICTORY_SOFT_VIEWS=copies` (new, off): the title's mapping calls for its copies' views are kept in our books and not
+made as Windows mappings until something touches them (our readers through the copy path, a fault making the view
+real). A port of VIctory-NVIDIA's soft views (readmet3xt-lab, f12996c and fb838e8), by opus-innovator, with the
+fixes a read-only review asked for: a soft view as a copy's source with an unmapped destination crashed (now fails
+the copy as before), a view made real before the guards saw it (now opened first), the one-thread mapping rule
+applied to the pool's calls too (now copies only), our in-place readers that mapped soft views, and a thread that
+holds the guards meeting one (now refused instead of waiting). Off, the lock order and paths are as before.
+
+174 is 170's set-up (the stream log, frame debug) with the switch and `VICTORY_SAMPLER_PRELUDE=1`, a newer build.
+opus-innovator's reading by the rule set before the run, 150-240 s [measured]:
+
+| | 170 | 174 |
+|---|---|---|
+| seconds with a frame past 70 ms | 18 | 10 (the bar was 9 or fewer) |
+| frames past 70 ms | 46 | 20 |
+| mean / p95 / p99 / worst frame, ms | 53.2 / 66.5 / 75.4 / 119.2 | 50.4 / 63.1 / 71.2 / 88.6 |
+| frames past 70 ms in 60-150 s | 187 | 46 |
+| copies' host mapping calls, ms a second | 13.2 | 4.2 |
+| the title's own mapping, ms a second (lock wait) | 45.5 (3.3) | 71.8 (16.4) |
+
+No soft view was made real in the 10 s lines (by the title, other code or the card). The copies' unmaps and maps
+fell from 471 and 408 a second to 245 and 235, but each of the title's own got dearer (an unmap about 75 us against
+24, a map 53 against 14). opus-innovator's reading [code; the rest unverified]: part of the lock wait's rise is
+where it is counted. With the books' order the remapping lock (exclusive among all mapping calls in both orders) is
+taken before the physical one, inside the measured wait, so the drain of readers in place moved into "lock wait";
+no new wait is added. The real rise is the title's calls' total (45.5 to 71.8 ms a second, their system calls 16.9
+to 30.8 for half as many calls). Guesses: the calls left are the title's own pool views, whose touched pages cost
+page-table work and cross-core flushes the copies' untouched views did not; and 174 ran more frames (1,786 against
+1,693 in the 90 s), so busier cores. To settle, if the second run also misses: the stack-sampling timeline on the
+title's mapping threads, or call times split by kind of view. Committed off by default: it
+misses its bar by one second; a second run after that lead first. Confounds: the sampler prelude (2,835 pipelines
+made in 174's first minute, before 150 s) and the newer build.
+
 ### The sun's 8x8 blocks and glowing hair: pipelines loaded with other static samplers (`[statsamp-1129]`, 173-173d)
 
 **Found [measured].** The blocks of sunlight and the character's hair glowing flat orange come from one fault:

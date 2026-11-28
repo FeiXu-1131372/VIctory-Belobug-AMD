@@ -91,6 +91,11 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // Asked of addresses a view kept in the books alone shows
+    // (`VICTORY_SOFT_VIEWS`): as if the view were mapped, which it is made.
+    if !base.is_null() {
+        materialize_for(base as usize, size, Touch::TitleCall);
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -237,6 +242,9 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // A view kept in the books alone (`VICTORY_SOFT_VIEWS`) is committed
+    // memory to the title: made a view of the host's before it asks.
+    materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -682,9 +690,130 @@ pub(crate) fn stream_notice() -> bool {
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+fn physical() -> Held {
+    let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDING.set(true);
+    Held(guard)
 }
+
+thread_local! {
+    /// This thread holds [`PHYSICAL`]: a fault of its own in a view kept in
+    /// the books alone cannot be made real here ([`materialize_for`]), which
+    /// would wait for the lock this thread holds.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`PHYSICAL`] held, and [`HOLDING`] said while it is (after foxhound's
+/// fork, commit f12996c by readmet3xt-lab).
+struct Held(MutexGuard<'static, Physical>);
+
+impl std::ops::Deref for Held {
+    type Target = Physical;
+    fn deref(&self) -> &Physical {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Physical {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HOLDING.set(false);
+    }
+}
+
+/// What a mapping call takes ahead of [`PHYSICAL`]: with views kept in the
+/// books alone ([`books_order`]), the change of mapping
+/// (`victory_gpu::title_memory_remapping`); without them nothing, and the
+/// call takes that after [`PHYSICAL`], as it always did.
+///
+/// Why the order matters with the books: a reader of title memory in place
+/// holds `victory_gpu::title_memory_reading` (the texture refresh's
+/// `Staging`, `texback::land`, a copy toward the title under it). If it
+/// faults into a view kept in the books alone, or writes one and asks for it
+/// first, [`materialize_for`] waits for [`PHYSICAL`]. A mapping call that
+/// held [`PHYSICAL`] and waited for the remapping lock, which waits for
+/// that reader, would wait for good. Taken in this order, a mapping call
+/// holds [`PHYSICAL`] only while it holds the remapping lock alone, so never
+/// while any thread reads in place.
+///
+/// The locks, outer to inner, with the books (`VICTORY_SOFT_VIEWS` set):
+/// - a mapping call: the remapping lock alone, [`PHYSICAL`], then for a
+///   moment each: [`SHOWN`], [`LAZY`], [`PAGES`] (shared), the GPU side's
+///   guards (alone, `title_memory_remapped` and the like), its record of
+///   views (`inplace`), its readback tickets (`texback`), its descriptor
+///   ranges, its shadows' maps (`title_memory_freeing`);
+/// - [`materialize_for`]: whatever the caller holds (the reading lock
+///   shared, at most, where it is known), [`PHYSICAL`], [`LAZY`] for a
+///   moment, then the guards (`victory_gpu::title_memory_made_real`: shared
+///   with block claims under renderer port 6, alone without). It never takes
+///   the remapping lock.
+/// - the GPU side's guards never wait for [`PHYSICAL`] (what they ask of
+///   us under their lock is [`soft_runs`], [`LAZY`] shared for a moment),
+///   and touch no title memory under it.
+///
+/// So every wait for [`PHYSICAL`] while a lock is held is either a mapping
+/// call's (which holds the remapping lock alone, and so excludes every
+/// reader that might wait for it) or [`materialize_for`]'s, whose holder of
+/// [`PHYSICAL`] waits only for locks nobody holds while waiting for
+/// [`PHYSICAL`].
+///
+/// Without the books (unset, the default and AMD's way): [`PHYSICAL`], then
+/// the remapping lock, exactly as before, and [`materialize_for`] returns at
+/// its first look ([`LAZY_N`] is 0), taking no lock.
+struct Ahead {
+    remapping: Option<victory_gpu::Remapping>,
+    /// (Tests: other mapping calls of the test process wait while a test of
+    /// the books runs in their order, `BOOKS_ORDER`.)
+    #[cfg(test)]
+    _order: Option<std::sync::RwLockReadGuard<'static, ()>>,
+}
+
+impl Ahead {
+    fn take() -> Ahead {
+        #[cfg(test)]
+        let _order = ORDER_IN_TEST.get().is_none().then(|| BOOKS_ORDER.read().unwrap_or_else(|e| e.into_inner()));
+        Ahead {
+            remapping: books_order().then(victory_gpu::title_memory_remapping),
+            #[cfg(test)]
+            _order,
+        }
+    }
+
+    /// The change of mapping: taken ahead, or now.
+    fn remapping(&mut self) -> victory_gpu::Remapping {
+        self.remapping.take().unwrap_or_else(victory_gpu::title_memory_remapping)
+    }
+}
+
+/// Whether mapping calls take their locks in the order views kept in the
+/// books alone need ([`Ahead`]): with `VICTORY_SOFT_VIEWS` set.
+fn books_order() -> bool {
+    #[cfg(test)]
+    if ORDER_IN_TEST.get() == Some(true) {
+        return true;
+    }
+    soft_views() != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set on its threads by a test that holds [`BOOKS_ORDER`] alone: their
+    /// mapping calls take no share of it, and with `true` the books' order
+    /// ([`books_order`]), switch or not.
+    static ORDER_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Held alone by a test of the order of the locks (the views kept in the
+/// books alone, and the order without them), shared by every other mapping
+/// call of the test process: two calls that took the two orders side by
+/// side would wait for each other.
+#[cfg(test)]
+static BOOKS_ORDER: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
 /// every request, from 24 workers, and used to wait there for the title's
@@ -1045,8 +1174,24 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// milliseconds.
 static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 
+/// The streaming log's line of mapping costs ([`MAPPING`]); then, with
+/// `VICTORY_SOFT_VIEWS`, of the views kept in the books alone since the last
+/// line: noted, let go untouched, made real; noted by the title's mapping
+/// calls and by page-mapping copies; made real by a fault of the title's
+/// code, by a fault of other code, asked for by the GPU side, by a call of
+/// the title's; reads of the GPU side served from the pages and their KiB
+/// ([`Soft`]); and how many such views there are now.
 pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    static BEFORE: Mutex<[u64; SOFT_FIELDS]> = Mutex::new([0; SOFT_FIELDS]);
+    let mapping: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let n: Vec<u64> = if soft_views() != 0 {
+        let mut soft = soft_since(&mut BEFORE.lock().unwrap_or_else(|e| e.into_inner())).to_vec();
+        soft[Soft::ReadBytes as usize] >>= 10;
+        soft.push(LAZY_N.load(Ordering::Relaxed) as u64);
+        mapping.iter().chain(&soft).copied().collect()
+    } else {
+        mapping.to_vec()
+    };
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
     (n[0] + n[5] > 0).then(|| {
         let all: Vec<String> = n
@@ -1261,6 +1406,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    map_pages(address, n, pages, soft_views() & SOFT_POOL != 0)
+}
+
+/// [`XMemMapPhysicalPages`]; `soft`: the views are kept in the books alone
+/// ([`soft_views`]).
+fn map_pages(address: *mut c_void, n: usize, pages: *const usize, soft: bool) -> *mut c_void {
     let base = address as usize;
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
@@ -1274,6 +1425,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
+    // (With the books, the remapping lock first: [`Ahead`].)
+    let mut ahead = Ahead::take();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1282,7 +1435,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = ahead.remapping();
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1307,7 +1460,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        if !place(&mut physical, base + i * PAGE, run * PAGE, first, soft.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1326,7 +1479,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if side_by_side_for(SOFT_POOL) > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1361,12 +1514,21 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    alias(to, from, len, soft_views() & SOFT_COPIES != 0)
+}
+
+/// [`map_alias`]; `soft`: the views are kept in the books alone, a page
+/// each ([`soft_views`]).
+fn alias(to: u64, from: u64, len: u64, soft: bool) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    let soft = soft.then_some(Soft::NotedCopies);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
+    // (With the books, the remapping lock first: [`Ahead`].)
+    let mut ahead = Ahead::take();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = ahead.remapping();
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1376,7 +1538,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !place(&mut physical, to + k, PAGE, slice, soft) {
             return false;
         }
     }
@@ -1387,7 +1549,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
+    if side_by_side_for(SOFT_COPIES) <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
@@ -1404,6 +1566,10 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
+        // (With the books, the remapping lock first: [`Ahead`]. Here with
+        // `VICTORY_SOFT_VIEWS=pool` only, whose page-mapping copies make
+        // views of the host's side by side, [`side_by_side_for`].)
+        let mut ahead = Ahead::take();
         let mut physical = physical();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
@@ -1419,7 +1585,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = ahead.remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1434,6 +1600,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
+        // (As in `map_aliases`.)
+        let mut ahead = Ahead::take();
         let mut physical = physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1457,7 +1625,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = ahead.remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1493,6 +1661,19 @@ fn side_by_side() -> usize {
         None if BUSY.2.load(Ordering::Relaxed) => WIDE,
         None => 1,
     }
+}
+
+/// [`side_by_side`] for the views of `kind` ([`SOFT_POOL`]: the title's
+/// scatter calls; [`SOFT_COPIES`]: the GPU's page-mapping copies): 1 while
+/// that kind is kept in the books alone (`VICTORY_SOFT_VIEWS`), whose views
+/// are noted by the caller one after the other with no call to stand in the
+/// host's queue for (mapping side by side, [`change`], maps views of the
+/// host's). The other kind maps side by side as before.
+fn side_by_side_for(kind: u8) -> usize {
+    if soft_views() & kind != 0 {
+        return 1;
+    }
+    side_by_side()
 }
 
 /// Threads while the title streams fast: they stand in the host's queue side
@@ -1617,6 +1798,16 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
+                if unlazy(op.at) {
+                    // Only in our books ([`map_lazy`]): its own placeholder
+                    // is there, and no view of the host's to unmap.
+                    soft_count(Soft::Gone, 1);
+                    if op.slice.is_none() {
+                        physical.holes.insert(op.at, PAGE);
+                    }
+                    op.own = true;
+                    continue;
+                }
                 (op.had, op.own) = (true, lean());
             }
             // Part of a larger view.
@@ -2064,6 +2255,23 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        if unlazy(at) {
+            // A view only in our books ([`map_lazy`]): no view of the host's
+            // to unmap; its own placeholder is there, and what stays of it
+            // stays in the books.
+            soft_count(Soft::Gone, 1);
+            if at >= base && at + size <= end {
+                physical.holes.insert(at, size);
+            }
+            if at < base {
+                map_lazy(physical, at, base - at, slice.clone(), None);
+            }
+            if at + size > end {
+                let index = slice.index + (end - at) / PAGE;
+                map_lazy(physical, end, at + size - end, Slice { index, ..slice }, None);
+            }
+            continue;
+        }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
@@ -2084,6 +2292,570 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
+    }
+}
+
+// Views kept in the books alone (`VICTORY_SOFT_VIEWS`). After foxhound's
+// fork (readmet3xt-lab): commits f12996c "Lazy views of title pages" and
+// fb838e8 "Title views kept in the books alone until the title's CPU
+// touches them", ported here by function (the trees share history only up
+// to 934e67f). Their own switch for lazy views alone (`VICTORY_LAZY_VIEWS`)
+// is not taken: lazy views are only the mechanism under these.
+
+/// The title's own mapping calls keep their views in our books alone
+/// ([`soft_views`]).
+const SOFT_POOL: u8 = 1;
+/// The GPU's page-mapping copies do.
+const SOFT_COPIES: u8 = 2;
+
+/// What a value of `VICTORY_SOFT_VIEWS` asks for ([`soft_views`]): `1` both
+/// kinds of views, `pool` and `copies` one each, anything else (unset, `0`,
+/// a word not known) neither.
+fn soft_views_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => SOFT_POOL | SOFT_COPIES,
+        Some("pool") => SOFT_POOL,
+        Some("copies") => SOFT_COPIES,
+        _ => 0,
+    }
+}
+
+/// [`soft_views`] as asked, saying nothing: also for [`module`], which is
+/// asked before the log is open. The switch's one reading.
+fn soft_views_asked() -> u8 {
+    // Read here: `VICTORY_SOFT_VIEWS` (off unless set; [`soft_views`]).
+    static ASKED: LazyLock<u8> =
+        LazyLock::new(|| soft_views_of(std::env::var("VICTORY_SOFT_VIEWS").ok().as_deref()));
+    *ASKED
+}
+
+/// Which of the title's views are kept in our books alone, with no view of
+/// the host's until something touches the memory itself
+/// (`VICTORY_SOFT_VIEWS`; off unless set, measured on NVIDIA only, untested
+/// on AMD). `1`: those of the title's own mapping calls
+/// (`XMemMapPhysicalPages`, into its pool) and those of the GPU's
+/// page-mapping copies (`CopyPageMappingsBatchX`, into its tiled heap);
+/// `pool`: the first alone; `copies`: the second alone.
+///
+/// Why: every view of the host's is a call to map it (`MapViewOfFile3`) and
+/// one to unmap it (`UnmapViewOfFile2`), each waiting for a lock of the
+/// kernel's that our guards' protection changes take too. Run 170 (this
+/// fork, RTX 5070 Ti): in the seconds that had a frame over 70 ms the
+/// host's system calls took 38.8 ms against 11.7, and waits for
+/// [`PHYSICAL`] 11.1 against 1.4; the worst frame was 119 ms, with 185 ms of
+/// unmaps in its second. (Foxhound's run stream2: 445,503 maps, 20.1 s, and
+/// 349,175 unmaps, 32.6 s, in 143 s.) A view kept in the books is one split
+/// of a placeholder the first time its addresses are used and no call after
+/// that.
+///
+/// Who needs the bytes at such a view, and how they get them:
+/// - DirectStorage writes the pages by number, through the section's own
+///   view ([`Section::window`]): as before.
+/// - The page-mapping copies take what the pool shows from the books
+///   ([`Physical::slice_at`]): as before.
+/// - The GPU side reads title memory through its reads, which take the
+///   bytes of such a view from the pages ([`soft_read`]), asks which memory
+///   is such a view ([`soft_runs`]) to take it for committed and to read a
+///   texture or a heap's records there through a copy, and guards such a
+///   view in its books, with no protection change (`victory_gpu::SoftViews`).
+///   Its writes there (copies toward the title, what shaders wrote) make the
+///   view real first.
+/// - The title's CPU, and whatever of ours touches the memory itself: the
+///   access faults, the GPU side's handler (first in the process) makes the
+///   view a mapping of the host's ([`materialize_for`]) and the access is
+///   made again. From then on it is a view as before, until the title
+///   unmaps it. What that handler does not see asks first: our writes
+///   through the kernel, the kernel's writes the runtime announces (file
+///   reads, DirectStorage's memory destinations), the title's
+///   `XMemVirtualQuery`, `VirtualFree` and `XMemVirtualAlloc` there, and,
+///   with this switch, its `VirtualQuery` and `VirtualProtect`
+///   ([`title_virtual_query`]). Not covered: another call of the host's
+///   that the title makes itself with such memory as an argument.
+///
+/// What a run must show (the streaming log's M line, and a line of the log
+/// every 10 s): how many views were made real, and by whose touch. If the
+/// title's code touches most of them, nothing is gained (a fault and a map
+/// where a map was).
+///
+/// With it the kind kept in the books maps on one thread, the other side by
+/// side as before ([`side_by_side_for`]), and the mapping calls take their
+/// locks in another order ([`Ahead`]).
+fn soft_views() -> u8 {
+    static ON: LazyLock<u8> = LazyLock::new(|| {
+        let which = soft_views_asked();
+        if which != 0 {
+            use_soft_views();
+            let said = std::thread::Builder::new().name("victory-soft-views".into()).spawn(|| {
+                let mut before = ([0; SOFT_FIELDS], [0; 4]);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if let Some(line) = soft_line(&mut before, 10) {
+                        tracing::info!("{line}");
+                    }
+                }
+            });
+            tracing::info!(
+                pool = which & SOFT_POOL != 0,
+                copies = which & SOFT_COPIES != 0,
+                line = said.is_ok(),
+                "title views are kept in the books alone until something touches them (VICTORY_SOFT_VIEWS)"
+            );
+        }
+        which
+    });
+    *ON
+}
+
+/// Tells the GPU side how views in our books alone are read, asked about
+/// and made real ([`soft_views`]).
+fn use_soft_views() {
+    victory_gpu::use_soft_views(victory_gpu::SoftViews {
+        materialize: |at, len| materialize_for(at, len, Touch::Asked),
+        fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
+        read: soft_read,
+        runs: soft_runs,
+    });
+}
+
+/// The views in our books that are no mapping of the host's yet: address,
+/// bytes and what they show. Written with [`PHYSICAL`] held (after it); read
+/// without it, so that the many questions and reads of the GPU side about
+/// title memory cost no wait behind a mapping call. Never held while another
+/// lock is taken.
+static LAZY: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+
+/// How many views [`LAZY`] holds: none, and nothing is asked of it.
+static LAZY_N: AtomicUsize = AtomicUsize::new(0);
+
+/// How many views in [`LAZY`] touch each 256 MiB of the first 2^40 bytes
+/// (where the title's memory is): what lies in a piece with none (the
+/// title's heaps, which the GPU side reads far more often than its views)
+/// is no question to [`LAZY`], which costs a lock and a search.
+static LAZY_AT: [std::sync::atomic::AtomicU32; 1 << 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 12];
+
+/// The pieces of [`LAZY_AT`], as a shift of the address.
+const LAZY_PIECE: u32 = 28;
+
+/// Notes in [`LAZY_AT`] that a view at `[base, base + len)` is in [`LAZY`]
+/// (`there`), or no more.
+fn lazy_at(base: usize, len: usize, there: bool) {
+    for piece in base >> LAZY_PIECE..=(base + len.max(1) - 1) >> LAZY_PIECE {
+        match LAZY_AT.get(piece) {
+            Some(n) if there => n.fetch_add(1, Ordering::AcqRel),
+            Some(n) => n.fetch_sub(1, Ordering::AcqRel),
+            None => break,
+        };
+    }
+}
+
+/// Whether a view in [`LAZY`] may overlap `[at, at + len)`.
+fn maybe_lazy(at: usize, len: usize) -> bool {
+    if LAZY_N.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let (first, last) = (at >> LAZY_PIECE, at.saturating_add(len.max(1) - 1) >> LAZY_PIECE);
+    // (A range over many pieces, or past them: [`LAZY`] says.)
+    last - first >= 16 || last >= LAZY_AT.len() || LAZY_AT[first..=last].iter().any(|n| n.load(Ordering::Acquire) != 0)
+}
+
+/// What is counted of the views in our books alone, since the start: the
+/// fields of the streaming log's M line after the mapping costs, in this
+/// order (there since the last line), then how many there are now.
+#[derive(Clone, Copy)]
+enum Soft {
+    /// Views noted with no view of the host's.
+    Noted = 0,
+    /// Let go before anything touched them: no map, no unmap.
+    Gone = 1,
+    /// Made views of the host's.
+    Real = 2,
+    /// Of the noted: by the title's own mapping calls.
+    NotedPool = 3,
+    /// By the GPU's page-mapping copies.
+    NotedCopies = 4,
+    /// Of those made real: by a fault of code in the title's main image.
+    FaultTitle = 5,
+    /// By a fault of other code (ours, a library's, the system's).
+    FaultOther = 6,
+    /// Asked for by the GPU side ahead of a touch the fault handler does
+    /// not see.
+    Asked = 7,
+    /// By a call of the title's about the memory.
+    TitleCall = 8,
+    /// Reads of the GPU side served from the pages.
+    Reads = 9,
+    /// Their bytes.
+    ReadBytes = 10,
+}
+
+const SOFT_FIELDS: usize = 11;
+
+static SOFT_N: [AtomicU64; SOFT_FIELDS] = [const { AtomicU64::new(0) }; SOFT_FIELDS];
+
+fn soft_count(what: Soft, n: u64) {
+    SOFT_N[what as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// [`SOFT_N`] since `before` held it, which holds it now.
+fn soft_since(before: &mut [u64; SOFT_FIELDS]) -> [u64; SOFT_FIELDS] {
+    let now: [u64; SOFT_FIELDS] = std::array::from_fn(|i| SOFT_N[i].load(Ordering::Relaxed));
+    let since = std::array::from_fn(|i| now[i].wrapping_sub(before[i]));
+    *before = now;
+    since
+}
+
+/// The last access that made a view real by a fault: its address and the
+/// code's, for a fault of the title's main image and for one of other code
+/// (0: none yet). Said in the log's line, not from the fault handler.
+static LAST_FAULT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// The log's line about the views in our books alone over the last
+/// `seconds` (since `before` held the counts), or `None` if there was
+/// nothing to say.
+fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 4]), seconds: u64) -> Option<String> {
+    let n = soft_since(&mut before.0);
+    // The GPU side's guards in the books, then [`REAL_HELD`]'s nanoseconds
+    // and [`REFUSED`]: since the last line.
+    let [blocks, others] = victory_gpu::soft_view_guards();
+    let others_now = [blocks, others, REAL_HELD[0].load(Ordering::Relaxed), REFUSED.load(Ordering::Relaxed)];
+    let since: [u64; 4] = std::array::from_fn(|i| others_now[i].wrapping_sub(before.1[i]));
+    before.1 = others_now;
+    let (guarded, held, refused) = ([since[0], since[1]], since[2], since[3]);
+    let worst = REAL_HELD[1].swap(0, Ordering::Relaxed);
+    let now = LAZY_N.load(Ordering::Relaxed);
+    if n.iter().all(|&n| n == 0) && now == 0 {
+        return None;
+    }
+    let of = |what: Soft| n[what as usize];
+    let image = crate::runtime::main_image().unwrap_or(0);
+    let last = |i: usize| {
+        let (at, code) = (LAST_FAULT[i].load(Ordering::Relaxed), LAST_FAULT[i + 1].load(Ordering::Relaxed));
+        match (at, i) {
+            (0, _) => String::new(),
+            (_, 0) => format!(" (the last at {at:#x}, code title+{:#x})", code.wrapping_sub(image)),
+            _ => format!(" (the last at {at:#x}, code {code:#x})"),
+        }
+    };
+    Some(format!(
+        "title views kept in the books alone (VICTORY_SOFT_VIEWS), last {seconds} s: {} noted with no view of the host's ({} by the title's mapping calls, {} by page-mapping copies), \
+         {} let go untouched (no map, no unmap); {} made views of the host's: {} by a fault of the title's code{}, {} by a fault of other code{}, \
+         {} asked for by the GPU side, {} by a call of the title's; {} reads of the GPU side served from the pages ({} MB); \
+         guarded in the books: {} blocks, {} more as other views of guarded pages; {now} such views now;          the runtime's lock on its views held {:.1} ms making them real (the longest {} us), {refused} asks turned down for the asker's locks",
+        of(Soft::Noted),
+        of(Soft::NotedPool),
+        of(Soft::NotedCopies),
+        of(Soft::Gone),
+        of(Soft::Real),
+        of(Soft::FaultTitle),
+        last(0),
+        of(Soft::FaultOther),
+        last(2),
+        of(Soft::Asked),
+        of(Soft::TitleCall),
+        of(Soft::Reads),
+        of(Soft::ReadBytes) >> 20,
+        guarded[0],
+        guarded[1],
+        held as f64 / 1e6,
+        worst / 1000,
+    ))
+}
+
+/// Takes the view at `at` out of [`LAZY`]; whether it was there. (Without
+/// any view in the books, the switch off: one look at [`LAZY_N`].)
+fn unlazy(at: usize) -> bool {
+    if LAZY_N.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    if let Some((size, _)) = &gone {
+        lazy_at(at, *size, false);
+        LAZY_N.fetch_sub(1, Ordering::AcqRel);
+    }
+    gone.is_some()
+}
+
+/// [`map`], in the books alone ([`soft_views`]): the addresses become one
+/// placeholder of their own, as the view would leave them, and the view is
+/// noted and told of; no view of the host's yet. Where they cannot be made
+/// one placeholder, the view is mapped now, as [`map`] does. `who`: whose
+/// view it is, for the counts (`None`: what stays of one that was cut).
+fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who: Option<Soft>) -> bool {
+    // The pages are committed now, as mapping a view commits them: the GPU
+    // side reads and writes them through views of its own of the section
+    // ([`soft_read`]; `inplace::beside`, where it puts bytes in beside a
+    // guard), and a page nothing has written yet would fault there. Through
+    // the section's view, once a page ([`Section::window`]); without that
+    // view (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
+    if slice.section.window(slice.index, len / PAGE).is_none() {
+        return map(physical, base, len, slice);
+    }
+    let own = physical.holes.remove(&base) == Some(len);
+    if !own {
+        split(base, len);
+        if !one_placeholder_there(base, len) {
+            return map(physical, base, len, slice);
+        }
+    }
+    // Known as in the books alone before the GPU side is told of the view:
+    // a refresh that guards it in between would find a placeholder of the
+    // host's, take the block for not there, and leave it out of its copies
+    // until the next mapping there.
+    lazy_at(base, len, true);
+    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+        // (None was there: `unmap` took it out. Counted right all the same.)
+        Some((before, _)) => lazy_at(base, before, false),
+        None => {
+            LAZY_N.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    shown_mut().note(base, len, &slice);
+    victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    physical.views.insert(base, (len, slice));
+    if let Some(who) = who {
+        soft_count(Soft::Noted, 1);
+        soft_count(who, 1);
+    }
+    true
+}
+
+/// [`map`], or [`map_lazy`] for `soft` (who asks, for the counts).
+fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, soft: Option<Soft>) -> bool {
+    match soft {
+        Some(who) => map_lazy(physical, base, len, slice, Some(who)),
+        None => map(physical, base, len, slice),
+    }
+}
+
+/// For the GPU side (`victory_gpu::SoftViews::read`): if a view in our
+/// books alone holds `at`, its bytes from there on, to its end or `len` at
+/// most, are copied from the pages to `to` by the caller's `copy`:
+/// `(Some(whether it did), bytes)`. Else `(None, n)`: the next `n` bytes,
+/// `len` at most, are in no such view. (A view whose section has no view of
+/// ours, [`Section::window`], is made a mapping of the host's and answered
+/// as the second.) Takes [`LAZY`] shared for a moment, and no other lock.
+fn soft_read(at: usize, to: *mut u8, len: usize, copy: fn(*const u8, *mut u8, usize) -> bool) -> (Option<bool>, usize) {
+    if len == 0 || !maybe_lazy(at, len) {
+        return (None, len);
+    }
+    let found = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let (base, size, slice) = match found {
+        Ok(view) => view,
+        Err(n) => return (None, n),
+    };
+    let n = (base + size - at).min(len);
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    // Committed, as the view would be when mapped: a page nothing wrote
+    // reads as zeros, as it would there. (The slice holds the section: its
+    // view stands while the bytes are copied, whatever the title unmaps.)
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        materialize_for(at, n, Touch::Asked);
+        return (None, n);
+    };
+    // The caller's copy, which fails where `to` is not there (a title
+    // destination the title unmapped, or a tiled page not resident): a plain
+    // copy here would fault outside any safe copy, and no view in the books
+    // there would make it go on. The title's writes to the pages race as on
+    // the console.
+    let copied = copy((window + within) as *const u8, to, n);
+    if copied {
+        soft_count(Soft::Reads, 1);
+        soft_count(Soft::ReadBytes, n as u64);
+    }
+    (Some(copied), n)
+}
+
+/// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
+/// `[at, at + len)` that views in our books alone show, in order, those
+/// that touch as one: (address, bytes). Takes [`LAZY`] shared for a moment,
+/// and no other lock (the guards ask it under theirs).
+fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    if len == 0 || !maybe_lazy(at, len) {
+        return runs;
+    }
+    let end = at.saturating_add(len);
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at).map(|(&base, view)| (base, view.0));
+    let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(&base, view)| (base, view.0));
+    for (base, size) in first.into_iter().chain(rest) {
+        let (from, to) = (base.max(at), (base + size).min(end));
+        match runs.last_mut() {
+            Some((start, bytes)) if *start + *bytes == from => *bytes += to - from,
+            _ => runs.push((from, to - from)),
+        }
+    }
+    runs
+}
+
+/// What made a view in our books alone a view of the host's.
+#[derive(Clone, Copy)]
+enum Touch {
+    /// An access that faulted, of the code at this address.
+    Fault(usize),
+    /// The GPU side, ahead of a touch the fault handler does not see.
+    Asked,
+    /// A call of the title's about the memory.
+    TitleCall,
+}
+
+/// Whether `code` lies in the title's main image.
+fn title_code(code: usize) -> bool {
+    static SIZE: AtomicUsize = AtomicUsize::new(0);
+    let Some(base) = crate::runtime::main_image() else {
+        return false;
+    };
+    let mut size = SIZE.load(Ordering::Relaxed);
+    if size == 0 {
+        // SAFETY: a mapped image: its headers are there (the DOS header's
+        // offset of the PE header, and that header's size of the image).
+        size = unsafe {
+            let pe = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            ((pe + 0x50) as *const u32).read_unaligned() as usize
+        };
+        SIZE.store(size, Ordering::Relaxed);
+    }
+    (base..base + size).contains(&code)
+}
+
+/// Whether `[base, base + len)` is one placeholder, exactly (Windows asked).
+fn one_placeholder_there(base: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(base as *const c_void, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == MEM_RESERVE
+        && info.AllocationBase as usize == base
+        && info.BaseAddress as usize == base
+        && info.RegionSize == len
+}
+
+/// Makes the views in our books alone ([`soft_views`]) that overlap
+/// `[at, at + len)` views of the host's; whether there were any and all of
+/// them could be made (then an access that faulted there is made again).
+/// For the GPU side's fault handler and its other touches of title memory
+/// (`victory_gpu::SoftViews`), and the title's calls above. `touch`: what
+/// asks, for the counts.
+///
+/// The locks ([`Ahead`] has the whole order): [`LAZY`] shared for a look
+/// (none taken at all without views in the books: the switch off, one look
+/// at [`LAZY_N`]); then [`PHYSICAL`], the GPU side's guards
+/// (`victory_gpu::title_memory_made_real`) and, under them, [`LAZY`] alone
+/// for a moment. Not on a thread that holds [`PHYSICAL`] ([`HOLDING`]), or
+/// the guards' lock or a block's claim (`victory_gpu::guards_held_here`):
+/// then it answers no, and says so once ([`refused`]).
+///
+/// What it costs others: [`PHYSICAL`] is held across the host's map of each
+/// view and the wait for the guards (their lock alone, or the claims of the
+/// view's blocks and their other views', which a refresh holds while it
+/// guards and copies them). A mapping call of the title's waits for it
+/// meanwhile, holding the remapping lock alone ([`Ahead`]), and so every
+/// reader of title memory in place and every other fault into such a view
+/// waits too. Not shortened: letting [`PHYSICAL`] go across the map would
+/// let a mapping call take the view out of the books while it becomes one
+/// of the host's, and then the books and the host disagree. The 10 s line
+/// says how long it was held ([`REAL_HELD`]).
+fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
+    if !maybe_lazy(at, len.max(1)) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
+        lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
+    };
+    {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        if lazy.is_empty() || overlapping(&lazy).is_empty() {
+            return false;
+        }
+    }
+    if HOLDING.get() || victory_gpu::guards_held_here() {
+        refused(at, len, HOLDING.get());
+        return false;
+    }
+    let physical = physical();
+    let held = std::time::Instant::now();
+    let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
+    // (None now: made real by another thread meanwhile, or let go by a
+    // mapping call. The access is made again; if let go, it faults as it
+    // would have with no books.)
+    let mut all = true;
+    for base in bases {
+        let Some((size, slice)) = physical.views.get(&base).cloned() else {
+            unlazy(base);
+            all = false;
+            continue;
+        };
+        // Its own placeholder is there ([`map_lazy`]). Mapped read-write,
+        // and the title writes through it from then on with no fault: what
+        // the GPU side guarded of it in its books, and the other views of
+        // its pages with it, is opened first and counts as written, and no
+        // refresh guards them again before the view is there. One the host
+        // would not map stays in the books (its bytes are read from the
+        // pages as before; the access that asked is not made again).
+        let made = victory_gpu::title_memory_made_real(base, size, &mut || {
+            if !show(base, size, &slice, true) {
+                return false;
+            }
+            unlazy(base);
+            true
+        });
+        if !made {
+            all = false;
+            continue;
+        }
+        soft_count(Soft::Real, 1);
+        match touch {
+            Touch::Fault(code) => {
+                let title = title_code(code);
+                soft_count(if title { Soft::FaultTitle } else { Soft::FaultOther }, 1);
+                let last = if title { 0 } else { 2 };
+                LAST_FAULT[last].store(at, Ordering::Relaxed);
+                LAST_FAULT[last + 1].store(code, Ordering::Relaxed);
+            }
+            Touch::Asked => soft_count(Soft::Asked, 1),
+            Touch::TitleCall => soft_count(Soft::TitleCall, 1),
+        }
+    }
+    let held = held.elapsed().as_nanos() as u64;
+    drop(physical);
+    REAL_HELD[0].fetch_add(held, Ordering::Relaxed);
+    REAL_HELD[1].fetch_max(held, Ordering::Relaxed);
+    all
+}
+
+/// [`PHYSICAL`] held by [`materialize_for`]: nanoseconds in all since the
+/// start, and the longest hold since the last line ([`soft_line`]).
+static REAL_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Asks to make views real that [`materialize_for`] turned down for the
+/// thread's locks, since the start.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// [`materialize_for`] turned an ask down: the thread holds [`PHYSICAL`]
+/// (`holding`) or the GPU side's guards. What asked fails (a copy of ours
+/// as where nothing is, our write through the kernel as lost, the title's
+/// access to the crash reporter), where waiting would hang. Said once at
+/// warn, and counted in the 10 s line.
+fn refused(at: usize, len: usize, holding: bool) {
+    if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            holding_views = holding,
+            holding_guards = !holding,
+            "a title view kept in the books alone (VICTORY_SOFT_VIEWS) was touched by a thread that holds a lock making it real needs: \
+             not made real, and the access fails (said once; counted in the line every 10 s)"
+        );
     }
 }
 
@@ -2177,6 +2949,10 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // A view kept in the books alone there (`VICTORY_SOFT_VIEWS`) is a view
+    // to the title (whose calls on it then fail as they did), not the
+    // placeholder the host has.
+    materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2185,11 +2961,37 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualQuery`, while views are kept in the books alone
+/// ([`soft_views`]): such a view at the address is a view to the title, not
+/// the placeholder the host has.
+extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    materialize_for(address as usize, 1, Touch::TitleCall);
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualQuery(address, out, size) }
+}
+
+/// The title's own `VirtualProtect`, as [`title_virtual_query`].
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    materialize_for(address as usize, size, Touch::TitleCall);
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualProtect(address, size, protect, old) }
+}
+
 pub(crate) fn module() -> HleModule {
+    // (The switch as asked, [`soft_views_asked`]: [`soft_views`] says what
+    // it does to a log that is not open yet.) Without it, the title's
+    // `VirtualQuery` and `VirtualProtect` are the host's, as before.
+    let soft = soft_views_asked() != 0;
+    let asks = [
+        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
+        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
+    ];
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![
+        exports: soft.then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -2204,7 +3006,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
-        ],
+        ])
+        .collect(),
     }
 }
 
@@ -2977,5 +3780,310 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn soft_views_are_asked_by_name() {
+        assert_eq!(soft_views_of(None), 0);
+        for off in ["", "0", "2", "on", "Copies", "pool,copies"] {
+            assert_eq!(soft_views_of(Some(off)), 0, "{off:?}");
+        }
+        assert_eq!(soft_views_of(Some("1")), SOFT_POOL | SOFT_COPIES);
+        assert_eq!(soft_views_of(Some(" 1 ")), SOFT_POOL | SOFT_COPIES);
+        assert_eq!(soft_views_of(Some("pool")), SOFT_POOL);
+        assert_eq!(soft_views_of(Some("copies\n")), SOFT_COPIES);
+    }
+
+    /// The GPU side's copy, for tests of [`soft_read`]: plain, into our own
+    /// buffers.
+    fn copy_in_test(from: *const u8, to: *mut u8, n: usize) -> bool {
+        // SAFETY: the tests' buffers hold `n` bytes; the pages' view does.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+        true
+    }
+
+    /// A test of the views kept in the books alone: the books' order on
+    /// this thread, every other test's mapping calls held back
+    /// ([`BOOKS_ORDER`]), and the GPU side told of the hooks.
+    struct InBooks(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+
+    impl InBooks {
+        fn begin() -> InBooks {
+            let order = BOOKS_ORDER.write().unwrap_or_else(|e| e.into_inner());
+            ORDER_IN_TEST.set(Some(true));
+            use_soft_views();
+            InBooks(order)
+        }
+    }
+
+    impl Drop for InBooks {
+        fn drop(&mut self) {
+            ORDER_IN_TEST.set(None);
+        }
+    }
+
+    /// Whether the view at `at` is in the books alone.
+    fn lazy(at: usize) -> bool {
+        LAZY.read().unwrap().contains_key(&at)
+    }
+
+    /// What the host has at `at`, not asking the runtime (which would make
+    /// a view in the books real).
+    fn host(at: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::VirtualQuery;
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+        info.State
+    }
+
+    /// Views kept in the books (the mechanism under `VICTORY_SOFT_VIEWS`):
+    /// mapped in the books, told of, a placeholder of their own on the host
+    /// until touched; a touch (a read that faults, the GPU side's or the
+    /// title's own questions) maps them, with the pages' bytes; one never
+    /// touched goes with no host view, and what stays of one cut in two
+    /// stays in the books. (After foxhound's fork, commit f12996c by
+    /// readmet3xt-lab.)
+    #[test]
+    fn lazy_views_are_mapped_when_touched() {
+        let _books = InBooks::begin();
+        let mut pages = [0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b, c, d) = (reserve(), reserve(), reserve(), reserve());
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        let lazy = |p: *mut c_void| lazy(p as usize);
+        let host = |p: *mut c_void| host(p as usize);
+        // The bytes, through a view mapped at once.
+        assert_eq!(map_pages(a, 3, pages.as_ptr(), false), a);
+        for k in 0..3 {
+            // SAFETY: mapped read-write.
+            unsafe { at(a, k).cast::<u8>().write(20 + k as u8) };
+        }
+
+        // In the books, not on the host.
+        assert_eq!(map_pages(b, 3, pages.as_ptr(), true), b);
+        assert!(lazy(b));
+        assert_eq!(host(b), MEM_RESERVE);
+        assert_eq!(physical().views.get(&(b as usize)).map(|v| v.0), Some(3 * PAGE));
+        // A read faults, and the handler maps it: the pages' bytes.
+        // SAFETY: mapped in the title's eyes; the fault handler maps it.
+        assert_eq!(unsafe { at(b, 1).cast::<u8>().read_volatile() }, 21);
+        assert!(!lazy(b));
+        assert_eq!(host(at(b, 2)), MEM_COMMIT);
+        // A write through it lands in the pages.
+        // SAFETY: mapped now.
+        unsafe { at(b, 2).cast::<u8>().write_volatile(42) };
+        // SAFETY: mapped.
+        assert_eq!(unsafe { at(a, 2).cast::<u8>().read() }, 42);
+
+        // Never touched, let go: no host view was there, and the addresses
+        // take a view again.
+        assert_eq!(map_pages(c, 3, pages.as_ptr(), true), c);
+        assert!(lazy(c));
+        assert_eq!(map_pages(c, 3, std::ptr::null(), true), c);
+        assert!(!lazy(c));
+        assert!(!physical().views.contains_key(&(c as usize)));
+        assert_eq!(host(c), MEM_RESERVE);
+        assert_eq!(map_pages(c, 3, pages.as_ptr(), false), c);
+        // SAFETY: mapped.
+        assert_eq!(unsafe { c.cast::<u8>().read() }, 20);
+
+        // Cut in two: the ends stay in the books, the middle is unmapped;
+        // asked through the GPU side's hook, an end is mapped with its
+        // bytes.
+        assert_eq!(map_pages(d, 3, pages.as_ptr(), true), d);
+        assert_eq!(map_pages(at(d, 1), 1, std::ptr::null(), true), at(d, 1));
+        assert!(lazy(d) && lazy(at(d, 2)));
+        assert!(!physical().views.contains_key(&(at(d, 1) as usize)));
+        assert!(materialize_for(at(d, 2) as usize, 1, Touch::Asked));
+        assert!(!lazy(at(d, 2)) && lazy(d));
+        // SAFETY: mapped now.
+        assert_eq!(unsafe { at(d, 2).cast::<u8>().read() }, 42);
+        assert_eq!(host(at(d, 1)), MEM_RESERVE);
+        // The title's question about a view in the books: committed memory.
+        assert_eq!(query(d).host.State, MEM_COMMIT);
+        assert!(!lazy(d));
+        // Nothing in the books there: the hook says so.
+        assert!(!materialize_for(d as usize, PAGE, Touch::Asked));
+
+        for p in [a, b, c, d] {
+            map_pages(p, 3, std::ptr::null(), true);
+        }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// A reader of title memory in place (holding the runtime's reading
+    /// lock, as the GPU side's texture refresh does) that faults into a view
+    /// in the books gets it mapped while a mapping call waits for that lock:
+    /// with the books the call takes the lock before the views
+    /// ([`Ahead`]), so neither waits for the other for good. (After
+    /// foxhound's fork, commit f12996c.)
+    #[test]
+    fn a_reader_in_place_faults_into_a_lazy_view_while_a_mapping_waits() {
+        let _books = InBooks::begin();
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let (a, b, c) = (reserve(), reserve(), reserve());
+        assert_eq!(map_pages(a as *mut c_void, 2, pages.as_ptr(), false) as usize, a);
+        // SAFETY: mapped read-write.
+        unsafe { (a as *mut u8).write(9) };
+        assert_eq!(map_pages(b as *mut c_void, 2, pages.as_ptr(), true) as usize, b);
+        let (reading, read) = (std::sync::Barrier::new(2), std::sync::atomic::AtomicU8::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _reading = victory_gpu::title_memory_reading();
+                reading.wait();
+                // Let the mapping call below begin to wait for the lock.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // SAFETY: mapped in the title's eyes; the fault handler maps it.
+                read.store(unsafe { (b as *const u8).read_volatile() }, Ordering::Relaxed);
+            });
+            reading.wait();
+            assert_eq!(map_pages(c as *mut c_void, 2, pages.as_ptr(), true) as usize, c);
+        });
+        assert_eq!(read.load(Ordering::Relaxed), 9);
+        for p in [a, b, c] {
+            map_pages(p as *mut c_void, 2, std::ptr::null(), true);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Views kept in the books alone (`VICTORY_SOFT_VIEWS`), the title's own
+    /// and the page-mapping copies': the host has a placeholder, the GPU
+    /// side's reads take the bytes from the pages and are told where such
+    /// views are; mapped anew or unmapped they change with no view of the
+    /// host's; a touch of the CPU's maps one with its pages' bytes, and it is
+    /// a view as any other from then on. (After foxhound's fork, commit
+    /// fb838e8 by readmet3xt-lab.)
+    #[test]
+    fn views_in_the_books_alone_are_read_from_their_pages() {
+        let _books = InBooks::begin();
+        let counted = |what: Soft| SOFT_N[what as usize].load(Ordering::Relaxed);
+        let kinds = [Soft::Noted, Soft::NotedPool, Soft::NotedCopies, Soft::Gone, Soft::Real, Soft::FaultOther, Soft::Reads];
+        let before = kinds.map(counted);
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let (pool, heap) = (reserve(), reserve());
+        let read = |at: usize, len: usize| {
+            let mut out = vec![0xeeu8; len];
+            let answer = soft_read(at, out.as_mut_ptr(), len, copy_in_test);
+            (answer, out)
+        };
+        let copy = |to: usize, from: usize| alias(to as u64, from as u64, PAGE as u64, true);
+        // The title maps its pool a call a page, DirectStorage fills the
+        // pages by number, and the GPU maps them into the heap out of order.
+        for k in 0..4 {
+            assert_eq!(map_pages((pool + k * PAGE) as *mut c_void, 1, pages[k..].as_ptr(), true) as usize, pool + k * PAGE);
+            assert!(write_physical(&pages[k..k + 1], 0, &vec![k as u8 + 1; PAGE]));
+        }
+        for (to, from) in [(0, 2), (1, 0), (2, 3)] {
+            assert!(copy(heap + to * PAGE, pool + from * PAGE));
+        }
+        for k in 0..4 {
+            assert!(lazy(pool + k * PAGE));
+            assert_eq!(host(pool + k * PAGE), MEM_RESERVE);
+            assert_eq!(lazy(heap + k * PAGE), k < 3);
+            assert_eq!(host(heap + k * PAGE), MEM_RESERVE);
+        }
+        // Where such views are: those that touch as one, cut to the range.
+        assert_eq!(soft_runs(heap, 4 * PAGE), [(heap, 3 * PAGE)]);
+        assert_eq!(soft_runs(heap + PAGE / 2, PAGE), [(heap + PAGE / 2, PAGE)]);
+        assert!(soft_runs(heap + 3 * PAGE, PAGE).is_empty());
+        // Their bytes, a view at a time; from inside one, to its end.
+        for (k, byte) in [(0, 3), (1, 1), (2, 4)] {
+            let ((copied, n), out) = read(heap + k * PAGE, 3 * PAGE);
+            assert_eq!(copied, Some(true));
+            assert_eq!(n, PAGE);
+            assert!(out[..PAGE].iter().all(|&b| b == byte) && out[PAGE..].iter().all(|&b| b == 0xee), "page {k}");
+        }
+        let (answer, out) = read(heap + PAGE - 4, 8);
+        assert_eq!((answer, &out[..]), ((Some(true), 4), &[3, 3, 3, 3, 0xee, 0xee, 0xee, 0xee][..]));
+        // A copy that fails (a destination that is not there): said, and
+        // the view stays as it is.
+        let mut out = [0u8; 8];
+        assert_eq!(soft_read(heap, out.as_mut_ptr(), 8, |_, _, _| false), (Some(false), 8));
+        assert!(lazy(heap) && host(heap) == MEM_RESERVE);
+        // No such view there: as much as was asked.
+        assert_eq!(read(heap + 3 * PAGE, PAGE).0, (None, PAGE));
+        // None of that made a view of the host's.
+        assert!((0..3).all(|k| lazy(heap + k * PAGE) && host(heap + k * PAGE) == MEM_RESERVE));
+        // Mapped anew in the books: the other page's bytes.
+        assert!(copy(heap, pool + PAGE));
+        assert!(lazy(heap) && host(heap) == MEM_RESERVE);
+        assert_eq!(read(heap, 1), ((Some(true), 1), vec![2]));
+        // Unmapped: gone, with no view of the host's ever there.
+        assert!(alias((heap + PAGE) as u64, 0, PAGE as u64, true));
+        assert!(!lazy(heap + PAGE) && !physical().views.contains_key(&(heap + PAGE)));
+        assert_eq!(soft_runs(heap, 4 * PAGE), [(heap, PAGE), (heap + 2 * PAGE, PAGE)]);
+        assert_eq!(read(heap + PAGE, 2 * PAGE).0, (None, PAGE));
+        // The CPU touches one: the handler maps it with its page's bytes,
+        // and a write through it lands in the page, which the pool's view of
+        // it (in the books still) shows.
+        // SAFETY: mapped in the title's eyes; the fault handler maps it.
+        assert_eq!(unsafe { ((heap + 2 * PAGE) as *const u8).read_volatile() }, 4);
+        assert!(!lazy(heap + 2 * PAGE));
+        assert_eq!(host(heap + 2 * PAGE), MEM_COMMIT);
+        // SAFETY: mapped now.
+        unsafe { ((heap + 2 * PAGE) as *mut u8).write_volatile(77) };
+        assert_eq!(read(pool + 3 * PAGE, 2), ((Some(true), 2), vec![77, 4]));
+        assert_eq!(read(heap + 2 * PAGE, 1).0, (None, 1));
+        // The pool lets go of the page: the heap keeps showing it.
+        assert_eq!(map_pages((pool + 3 * PAGE) as *mut c_void, 1, std::ptr::null(), true) as usize, pool + 3 * PAGE);
+        assert!(!lazy(pool + 3 * PAGE));
+        // SAFETY: mapped.
+        assert_eq!(unsafe { ((heap + 2 * PAGE) as *const u8).read_volatile() }, 77);
+        // Counted (other tests count too: at least these).
+        let after = kinds.map(counted);
+        for (i, least) in [8, 4, 4, 3, 1, 1, 6].into_iter().enumerate() {
+            assert!(after[i] - before[i] >= least, "count {i}: {} to {}", before[i], after[i]);
+        }
+        let line = soft_line(&mut ([0; SOFT_FIELDS], [0; 4]), 10).expect("something to say");
+        assert!(line.contains("noted with no view of the host's") && line.contains("by a fault of other code (the last at"), "{line}");
+        assert!(alias(heap as u64, 0, 4 * PAGE as u64, true));
+        map_pages(pool as *mut c_void, 4, std::ptr::null(), true);
+        assert_eq!(host(heap + 2 * PAGE), MEM_RESERVE);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// The switch unset (the default, and AMD's way): the mapping calls
+    /// take [`PHYSICAL`] first and the change of mapping after it, as they
+    /// always did; the title's mapping calls and the page-mapping copies
+    /// make views of the host's; nothing is kept in the books; and the
+    /// title's `VirtualQuery` and `VirtualProtect` stay the host's. (Skipped
+    /// with `VICTORY_SOFT_VIEWS` set in the test's environment.)
+    #[test]
+    fn without_the_switch_the_mapping_calls_are_as_before() {
+        if soft_views_asked() != 0 {
+            eprintln!("VICTORY_SOFT_VIEWS is set: skipped");
+            return;
+        }
+        assert_eq!(soft_views(), 0);
+        // No change of mapping taken ahead of the runtime's lock.
+        let ahead = Ahead::take();
+        assert!(ahead.remapping.is_none());
+        drop(ahead);
+        let pages = allocate(2);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 2, pages.as_ptr()) as usize, a);
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        for at in [a, a + PAGE, b, b + PAGE] {
+            assert!(!lazy(at), "{at:#x}");
+            assert_eq!(host(at), MEM_COMMIT, "{at:#x}");
+        }
+        assert!(soft_runs(a, 2 * PAGE).is_empty() && soft_runs(b, 2 * PAGE).is_empty());
+        let names: Vec<&str> = module().exports.iter().map(|e| e.name).collect();
+        assert!(!names.contains(&"VirtualQuery") && !names.contains(&"VirtualProtect"), "{names:?}");
+        assert!(names.contains(&"VirtualFree"));
+        assert!(map_alias(b as u64, 0, 2 * PAGE as u64));
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 2, std::ptr::null()) as usize, a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 }

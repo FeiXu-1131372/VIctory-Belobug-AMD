@@ -156,7 +156,8 @@ pub fn setting_or_nvidia(name: &str) -> Option<String> {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    Remapping, SoftViews, guards_held_here, kernel_writing, soft_view_guards, title_memory_allocated,
+    title_memory_freed, title_memory_made_real, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    use_soft_views, writing as kernel_will_write,
 };

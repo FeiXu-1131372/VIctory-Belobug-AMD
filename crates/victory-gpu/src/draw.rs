@@ -4978,8 +4978,18 @@ fn describe(view: Option<&View>) -> String {
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {
-            // SAFETY: 16 committed bytes of title memory.
-            let v = unsafe { (*address as *const [f32; 4]).read_unaligned() };
+            // A view the runtime keeps in its books alone there
+            // (`VICTORY_SOFT_VIEWS`) is read from its pages through a copy,
+            // which this look leaves as it is. (None without the switch: as
+            // before.)
+            let v: [f32; 4] = if crate::watch::soft_runs(*address as usize, 16).is_empty() {
+                // SAFETY: 16 committed bytes of title memory.
+                unsafe { (*address as *const [f32; 4]).read_unaligned() }
+            } else {
+                let mut raw = [0u8; 16];
+                crate::host::read_into(*address as *const u8, &mut raw);
+                std::array::from_fn(|i| f32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]))
+            };
             format!("Constant({address:#x}, {size}) {v:?}")
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),

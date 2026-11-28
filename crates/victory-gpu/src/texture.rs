@@ -1351,7 +1351,13 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        // (A texture with pages in views the runtime keeps in its books
+        // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
+        // bytes come from the pages, through the copy, and no fault makes a
+        // view of the host's under `_mapped`. `_mapped` is held: no view
+        // becomes one of those before the read in place below is done, as
+        // the runtime notes them only while it changes a mapping.)
+        if through_copy() || !crate::watch::soft_runs(self.memory as usize, size).is_empty() {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1698,6 +1704,27 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
+    // committed as far as the title goes, and stay as they are; what lies
+    // between them is asked of the kernel. (A one-byte read of each of their
+    // pages would say so too, `readable`, but a page at a time; no such views
+    // without the switch: as before. After foxhound's fork, commit fb838e8.)
+    let runs = crate::watch::soft_runs(at as usize, len);
+    if runs.is_empty() {
+        return committed_there(at, len);
+    }
+    let (mut from, end) = (at as usize, at as usize + len);
+    for (run, bytes) in runs {
+        if run > from && !committed_there(from as *const u8, run - from) {
+            return false;
+        }
+        from = run + bytes;
+    }
+    from >= end || committed_there(from as *const u8, end - from)
+}
+
+/// [`committed`], of memory the host has mapped or has not.
+fn committed_there(at: *const u8, len: usize) -> bool {
     if by_query() {
         return committed_by_query(at, len);
     }

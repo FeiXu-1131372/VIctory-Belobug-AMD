@@ -478,7 +478,18 @@ pub(crate) fn sync_heaps() {
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
-                let records: &[u8] = if in_place {
+                // (Records in views the runtime keeps in its books alone,
+                // `VICTORY_SOFT_VIEWS`, are no memory to read in place: they
+                // are read through the copy below, from their pages, and no
+                // fault makes a view of the host's for our look. The runtime
+                // notes such views only while it changes a mapping: with no
+                // change under way from the look to the read (the reading
+                // lock, not waited for), none comes between. None without
+                // the switch: in place, as before, and no lock.)
+                let soft = crate::watch::soft().is_some();
+                let reading = (in_place && soft).then(crate::watch::title_memory_reading_now).flatten();
+                let place = in_place && (!soft || reading.is_some() && crate::watch::soft_runs(lead, to.saturating_sub(lead)).is_empty());
+                let records: &[u8] = if place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
                     let at = std::time::Instant::now();
@@ -487,6 +498,7 @@ pub(crate) fn sync_heaps() {
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
                     let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    drop(reading);
                     out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
@@ -505,6 +517,7 @@ pub(crate) fn sync_heaps() {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
+                    drop(reading);
                     let at = std::time::Instant::now();
                     page_bytes.resize(to - from, 0);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {

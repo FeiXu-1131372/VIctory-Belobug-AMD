@@ -1595,6 +1595,19 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
+                // A source in views the runtime keeps in its books alone
+                // (`VICTORY_SOFT_VIEWS`) is read from their pages, and stays
+                // as it is: a copy in place would fault and make it a view
+                // of the host's. (None without the switch: as before.)
+                if !crate::watch::soft_runs(src as usize, len).is_empty() {
+                    let mut bytes = vec![0u8; len];
+                    if crate::host::read_into(src as *const u8, &mut bytes) {
+                        // SAFETY: committed title memory (a view in the
+                        // books there is made real by the fault).
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, len) };
+                    }
+                    return;
+                }
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
             }

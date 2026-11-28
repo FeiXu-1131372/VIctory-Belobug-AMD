@@ -613,6 +613,11 @@ unsafe fn piece_at(
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
         crate::watch::landing(from, to - from);
+        // Into the title's own addresses: a view the runtime keeps in its
+        // books alone there (`VICTORY_SOFT_VIEWS`) is made one of the
+        // host's first, or the merge would find nothing there. (Our own view
+        // of its pages, `beside`, needs none. Nothing without the switch.)
+        crate::watch::materialize(from, to - from);
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
