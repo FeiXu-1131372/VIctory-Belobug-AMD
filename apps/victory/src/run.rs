@@ -128,6 +128,13 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    if execute {
+        let (gpu_optimal, standard) = victory_hle::console::current().title_memory();
+        if let Some(warning) = victory_hle::modules::xmem::budget_warning(gpu_optimal + standard) {
+            println!("memory         {warning}");
+            tracing::warn!("{warning}");
+        }
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -241,6 +248,7 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    victory_hle::on_allocation_refused(victory_hle::modules::xmem::allocation_refused);
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

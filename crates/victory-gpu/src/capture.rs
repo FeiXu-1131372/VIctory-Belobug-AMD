@@ -152,7 +152,28 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || asked(n))
+}
+
+/// The frame saved because a file named `shot` appeared in the capture
+/// folder: a script that watches the run (`scripts\metrics\scenario.ps1`)
+/// asks for a picture now, not at a frame number it cannot know. The file is
+/// removed, and the log says which frame was taken (`a picture asked for`).
+/// One file system query a present, with a capture folder only.
+fn asked(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SHOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    // A present asks more than once for the same frame.
+    if SHOT.load(Relaxed) == n {
+        return true;
+    }
+    let Some(folder) = folder() else { return false };
+    if std::fs::remove_file(folder.join("shot")).is_err() {
+        return false;
+    }
+    SHOT.store(n, Relaxed);
+    tracing::info!(frame = n, "a picture asked for: frame-{n}.png");
+    true
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

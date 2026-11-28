@@ -229,7 +229,7 @@ fn card_limits() -> (u64, u64) {
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+        if let Some(kib) = crate::switch::or_nvidia("VICTORY_CARD_BUFFERS_MIN_KB").and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
         {
             min_bytes = kib << 10;
@@ -450,7 +450,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none; 4096 by default
+/// on an NVIDIA card, `crate::switch::NVIDIA_DEFAULTS`).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -470,7 +471,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        crate::switch::or_nvidia("VICTORY_CARD_WINDOWS_MB").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
     })
 }
 
@@ -5641,8 +5642,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: askings for such copies, copies made, and of
+/// those the ones another thread had made meanwhile (unlocked only).
+/// And of the copies made, those on a kept buffer ([`spare`]).
+static EXACT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5661,6 +5664,11 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    exact_as(address, len, exact_unlocked())
+}
+
+/// [`exact`], with the lock let go while a copy is made or not.
+fn exact_as(address: u64, len: u64, unlocked: bool) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
@@ -5671,31 +5679,155 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // Unlocked, the copies the look lets go are let go with the lock let go
+    // too: each is a committed resource the driver frees (or a buffer kept
+    // for the next copy of its size, [`spare`]).
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        // Unlocked, the idle ones are looked for once every eighth of the
+        // map's size in new copies, not at each: the look goes through every
+        // copy kept (some 4,000 in the world, most held by a list or a slot),
+        // with two calls into the driver's object for each.
+        let look = map.len() >= MANY && (!unlocked || EXACT_MISSES.fetch_add(1, Ordering::Relaxed) as usize >= map.len() / 8);
+        if look {
+            EXACT_MISSES.store(0, Ordering::Relaxed);
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately.
+            map.retain(|_, (shadow, used)| {
+                let keep = Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now;
+                if !keep && unlocked {
+                    gone.push(shadow.clone());
+                }
+                keep
+            });
+        }
+        if !unlocked {
+            let shadow = exact_made(address, len, exact_reuse())?;
+            map.insert((address, len), (shadow.clone(), now));
+            return Some(shadow);
+        }
+    }
+    // Held by nothing else now: no list, and no slot shows the buffer.
+    gone.into_iter().for_each(|g| spare(g, exact_reuse()));
+    // Made with the lock let go, so that the other threads' askings for
+    // copies already made go on meanwhile; another thread may have made the
+    // same one by then, and its copy is taken (this one goes unused).
+    let shadow = exact_made(address, len, exact_reuse())?;
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (tick, map) = &mut *guard;
     *tick += 1;
     let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    match map.entry((address, len)) {
+        std::collections::btree_map::Entry::Occupied(mut there) => {
+            there.get_mut().1 = now;
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            Some(there.get().0.clone())
+        }
+        std::collections::btree_map::Entry::Vacant(room) => {
+            room.insert((shadow.clone(), now));
+            Some(shadow)
+        }
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+}
+
+/// A new copy for [`exact`], counted: on a buffer kept from a copy let go
+/// ([`spare`]), or a new one.
+fn exact_made(address: u64, len: u64, reuse: bool) -> Option<Arc<Shadow>> {
+    let size = len.next_multiple_of(256);
+    let kept = reuse
+        .then(|| {
+            let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            let found = spares.1.get_mut(&size)?.pop()?;
+            spares.0 -= size;
+            Some(found)
+        })
+        .flatten();
+    let (buffer, data) = match kept {
+        Some(Spare(buffer, data)) => {
+            EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
+            (buffer, data)
+        }
+        None => host()?.shared_buffer(size)?,
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    Some(Arc::new(Shadow::new(buffer, data, gpu, address, len)))
+}
+
+/// A copy's buffer kept for the next copy of its size, mapped: the buffer
+/// and where the PC sees its bytes.
+struct Spare(ID3D12Resource, *mut u8);
+// SAFETY: the pointer is the buffer's mapping, which lives with the buffer;
+// a spare is used by one thread at a time (taken out of the lock).
+unsafe impl Send for Spare {}
+
+/// Kept buffers, by size, and their bytes in all.
+#[allow(clippy::type_complexity)]
+static SPARES: Mutex<(u64, BTreeMap<u64, Vec<Spare>>)> = Mutex::new((0, BTreeMap::new()));
+
+/// A copy [`exact`] let go, which nothing else holds: its buffer kept for the
+/// next copy of the same size (`VICTORY_EXACT_REUSE=1`, up to 256 MB in all),
+/// or freed as before.
+fn spare(shadow: Arc<Shadow>, reuse: bool) {
+    const MOST: u64 = 256 << 20;
+    if !reuse || Arc::strong_count(&shadow) != 1 || shadow.place.is_some() {
+        return;
+    }
+    let size = shadow.len.next_multiple_of(256);
+    let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    if spares.0 + size > MOST {
+        return;
+    }
+    spares.0 += size;
+    spares.1.entry(size).or_default().push(Spare(shadow.buffer.clone(), shadow.data));
+    // (The copy goes once the lock is let go: its counts, not its buffer.)
+    drop(spares);
+    drop(shadow);
+}
+
+/// `VICTORY_EXACT_REUSE=1` (with `VICTORY_EXACT_UNLOCKED=1`): a copy [`exact`]
+/// lets go leaves its buffer for the next copy of the same size, instead of
+/// a committed resource freed and another made, resident and mapped for the
+/// next one. The world makes 400 such copies a frame and they spend that
+/// time in the driver (profile of run `unlocked`, 2026-11-28: `resident` and
+/// `shared_buffer` under `view_home`). A buffer is kept only when nothing but
+/// the copy held it, as before it was freed; its bytes are taken again from
+/// title memory as a new buffer's are. Off by default until measured.
+fn exact_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// New copies since [`exact`] last looked for idle ones (unlocked only).
+static EXACT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_EXACT_UNLOCKED=1`: [`exact`] makes a new copy's buffer with its
+/// map's lock let go, and looks for idle copies once every eighth of the
+/// map's size in new copies instead of at each one. Off by default until a
+/// run measures it. Why: on a host without raw twins (NVIDIA) the world asks
+/// for 1,600 to 3,700 such copies a frame and makes 200 to 600 of them, each
+/// a committed resource made resident and mapped; with the lock held through
+/// that and through a look at all of some 4,000 copies kept, the eight list
+/// threads spent about 80% of their time waiting on this one lock (profile of
+/// run `profile-base`, 2026-11-28: `view_home` under `buffer_copy`,
+/// `buffer_srv`). What is made, kept and handed out is the same either way;
+/// only the order between threads changes. Shared with AMD, where few views
+/// take this path; not measured there.
+fn exact_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_UNLOCKED").is_some_and(|v| v == "1"))
 }
 
 /// Copies of single views' bytes made since the start.
@@ -5705,14 +5837,28 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, twice, reused] = [0, 1, 2, 3].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let unlocked = if exact_unlocked() {
+        format!(
+            "; made with the lock let go (VICTORY_EXACT_UNLOCKED=1), {:.1} per frame made by two threads at once",
+            twice as f64 / frames
+        )
+    } else {
+        String::new()
+    };
+    let unlocked = if exact_reuse() {
+        let kept = SPARES.lock().unwrap_or_else(|e| e.into_inner()).0 >> 20;
+        format!("{unlocked}; {:.1} per frame on a buffer kept from a copy let go (VICTORY_EXACT_REUSE=1), {kept} MB kept", reused as f64 / frames)
+    } else {
+        unlocked
+    };
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept{unlocked}",
         asked as f64 / frames,
         made as f64 / frames
     );
@@ -5907,4 +6053,75 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::{Arc, exact_as, exact_made, spare};
+
+    /// A copy let go leaves its buffer, still mapped, to the next copy of the
+    /// same size, and only to one of that size.
+    #[test]
+    fn a_copy_let_go_leaves_its_buffer_to_the_next_of_its_size() {
+        if crate::host::host().is_none() {
+            eprintln!("no host D3D12 device: skipped");
+            return;
+        }
+        // A size of this test alone, as the kept buffers are the process's.
+        let len = 0x1_2340;
+        let first = exact_made(0x7c_0000_0000, len, true).expect("a copy");
+        let buffer = first.buffer.clone();
+        // SAFETY: the copy's mapping, `len` bytes long.
+        unsafe { first.data.write_bytes(0x5a, 16) };
+        spare(first, true);
+        let other = exact_made(0x7c_1000_0000, len + 0x400, true).expect("a copy");
+        assert!(other.buffer != buffer, "another size gets a buffer of its own");
+        let next = exact_made(0x7c_2000_0000, len, true).expect("a copy");
+        assert!(next.buffer == buffer, "the same size gets the kept buffer");
+        assert_eq!((next.start, next.len), (0x7c_2000_0000, len));
+        // SAFETY: as above; still mapped.
+        assert_eq!(unsafe { next.data.read() }, 0x5a, "mapped, as it was");
+        // Held by someone else, it is not kept.
+        let held = next.clone();
+        spare(next, true);
+        let after = exact_made(0x7c_3000_0000, len, true).expect("a copy");
+        assert!(after.buffer != held.buffer, "a copy still held keeps its buffer");
+    }
+
+    /// Threads asking at once for the same view copies get one copy each
+    /// (the same object to all of them), with the lock let go while one is
+    /// made or not; different views get different copies. Addresses of this
+    /// test alone, as the copies' map is the process's.
+    #[test]
+    fn threads_asking_at_once_share_one_copy_of_a_view() {
+        if crate::host::host().is_none() {
+            eprintln!("no host D3D12 device: skipped");
+            return;
+        }
+        for (unlocked, base) in [(true, 0x7a_0000_0000u64), (false, 0x7b_0000_0000)] {
+            let views: Vec<(u64, u64)> = (0..24).map(|n| (base + n * 0x1_0004, 0x40 + n * 4)).collect();
+            let got: Vec<Vec<Arc<super::Shadow>>> = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..8)
+                    .map(|_| {
+                        let views = &views;
+                        s.spawn(move || {
+                            views.iter().map(|&(at, len)| exact_as(at, len, unlocked).expect("a copy")).collect()
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().expect("thread")).collect()
+            });
+            for (n, &(at, len)) in views.iter().enumerate() {
+                let first = &got[0][n];
+                assert_eq!((first.start, first.len), (at, len), "unlocked={unlocked}");
+                assert!(got.iter().all(|g| Arc::ptr_eq(&g[n], first)), "one copy of view {n}, unlocked={unlocked}");
+                if n > 0 {
+                    assert!(!Arc::ptr_eq(&got[0][n - 1], first), "views {n} and {} apart", n - 1);
+                }
+            }
+            // And asked again later, the same copy.
+            let again = exact_as(views[3].0, views[3].1, unlocked).expect("a copy");
+            assert!(Arc::ptr_eq(&again, &got[5][3]), "unlocked={unlocked}");
+        }
+    }
 }

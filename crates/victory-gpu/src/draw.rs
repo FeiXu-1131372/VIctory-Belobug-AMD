@@ -3444,17 +3444,42 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            // `VICTORY_PORT_CBV_SLOT=1` on a host without raw twins: the
+            // shaders read a constant buffer of this table as raw bytes
+            // through its slot, which only a table made afresh here holds
+            // as a raw view. Left to the title's own slots (constant buffer
+            // views) the read would be of the wrong kind, so the draw is
+            // dropped instead, as it is for want of dynamic slots (`bind`),
+            // and counted by itself (`crate::port_cbv::not_afresh`): in the
+            // frame line's "dropped" it would be one of many.
+            let afresh_or_dropped = group.has_cbv && crate::port_cbv::slot_route();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                if afresh_or_dropped {
+                    crate::port_cbv::not_afresh();
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
+                if afresh_or_dropped {
+                    crate::port_cbv::not_afresh();
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                if afresh_or_dropped {
+                    crate::port_cbv::not_afresh();
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             }
             let Some(host) = heap.host() else {
+                if afresh_or_dropped {
+                    crate::port_cbv::not_afresh();
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             };
             let mut selected: Vec<u32> = group
@@ -3479,6 +3504,10 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                if afresh_or_dropped {
+                    crate::port_cbv::not_afresh();
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -3621,16 +3650,65 @@ impl State {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
-                        if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
-                                        crate::port_cbv::in_place(size);
-                                        continue;
-                                    }
-                                    crate::port_cbv::copied(false);
-                                }
-                                None => crate::port_cbv::copied(true),
+                        // That is through the raw twin of the slot. On a
+                        // host whose view heap has none the buffer is
+                        // copied as before and counted as that, and what
+                        // holds its bytes is not looked for; or, with
+                        // the switch below, the slot itself is the raw
+                        // view. (With twins: as it was, whatever that
+                        // switch says. The machine this was changed on
+                        // has none, so the twin path was not run.)
+                        let (twins, in_slot) = (host.has_twins(), crate::port_cbv::in_slot_on());
+                        if in_slot && !twins {
+                            // `VICTORY_PORT_CBV_SLOT=1` on a host without
+                            // twins: translated shaders read this slot
+                            // itself as raw bytes, so it is made a raw
+                            // view, of the title's bytes where they are or
+                            // else of a copy of them.
+                            let shadow = if crate::port_cbv::in_place_on() {
+                                crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())
+                            } else {
+                                None
+                            };
+                            let given = shadow
+                                .as_ref()
+                                .is_some_and(|s| host.constant_raw_slot_at(index, &s.buffer, s.gpu(address), size));
+                            crate::port_cbv::took(crate::port_cbv::path(twins, in_slot, shadow.is_some(), given), size);
+                            if given {
+                                continue;
+                            }
+                            // No memory for the copy, or below no bytes
+                            // to show: a raw view that reads zeros (the
+                            // null view of `make_null` is a texture's).
+                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                                host.null_raw_at(index);
+                                continue;
+                            };
+                            // (The list's memory is on 256 bytes.)
+                            if host.constant_raw_slot_at(index, &buffer, gpu, size) {
+                                // Not `defer_constants`: with
+                                // `VICTORY_CARD_STEPS` the fill it records
+                                // has the slot made a constant buffer view
+                                // of another buffer
+                                // (`crate::descriptor::constant_slot`),
+                                // which these shaders would read as raw
+                                // bytes. This fill is done on the CPU.
+                                list.defer_fill(to, address as *const u8, size as usize);
+                            } else {
+                                host.null_raw_at(index);
+                            }
+                            continue;
+                        }
+                        if crate::port_cbv::on() && !twins {
+                            crate::port_cbv::took(crate::port_cbv::path(twins, in_slot, false, false), size);
+                        } else if crate::port_cbv::in_place_on() {
+                            let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place());
+                            let given = shadow
+                                .as_ref()
+                                .is_some_and(|s| host.constant_raw_at(index, &s.buffer, s.gpu(address), size));
+                            crate::port_cbv::took(crate::port_cbv::path(twins, in_slot, shadow.is_some(), given), size);
+                            if given {
+                                continue;
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {

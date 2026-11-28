@@ -3901,6 +3901,153 @@ mod tests {
         }
     }
 
+    /// What happens today to copies between a target in a stand-in format
+    /// ([`target_format`]) and texels in the title's own 16-bit format: all
+    /// three kinds are skipped and counted (`crate::list::UNLIKE_COPIES`),
+    /// and the title's bytes do not reach the target. On a host that renders
+    /// to B4G4R4A4 itself there is no stand-in and nothing to test.
+    ///
+    /// This pins the shortcut `target_format` names, it does not approve it:
+    /// when the copies are converted, the last assertion turns round.
+    #[cfg(windows)]
+    #[test]
+    fn copies_between_a_stand_in_target_and_title_texels_are_skipped_and_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        const B4G4R4A4: u32 = 115;
+        const RGBA8: u32 = 28;
+        const TARGET: u32 = 1;
+        const COPY_DEST: u32 = 0x400;
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let (mut target, mut plain, mut source) = (null, null, null);
+        let made = |desc: &ResourceDesc, out: &mut This| {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, desc, COPY_DEST, null.cast(), iid, out), S_OK);
+        };
+        made(&ResourceDesc { flags: TARGET, ..texture(4, 4, B4G4R4A4, 1) }, &mut target);
+        made(&texture(4, 4, B4G4R4A4, 1), &mut plain);
+        made(&buffer(1024), &mut source);
+        if !stands_in(target) {
+            eprintln!("the host renders to B4G4R4A4 itself: no stand-in, not run");
+            return;
+        }
+        assert!(!stands_in(plain), "a texture the title fills keeps its format");
+        let host_target = host_resource(target).unwrap();
+        // SAFETY: a live resource.
+        assert_eq!(unsafe { host_target.GetDesc() }.Format.0 as u32, RGBA8);
+
+        // Sixteen texels the title would send, and what they are as 8-bit RGBA:
+        // blue in the low four bits, then green, red and alpha, each times 17.
+        let (data, _) = buffer_bytes(source).unwrap();
+        // SAFETY: the buffer holds 1024 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+        let mut converted = [[0u8; 16]; 4];
+        for row in 0..4 {
+            for x in 0..4 {
+                let word = 0x1234u16.wrapping_mul((row * 4 + x + 1) as u16) | 0x8001;
+                bytes[row * 256 + x * 2..][..2].copy_from_slice(&word.to_le_bytes());
+                let channel = |shift: u16| ((word >> shift) & 15) as u8 * 17;
+                converted[row][x * 4..][..4].copy_from_slice(&[channel(8), channel(4), channel(0), channel(12)]);
+            }
+        }
+
+        let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed]);
+        let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+        let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+        let (mut queue, mut allocator, mut list) = (null, null, null);
+        let queue_desc = [0u32; 4];
+        assert_eq!(crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+        assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list), S_OK);
+
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        let rows = |format: u32| PlacedFootprint { offset: 0, format, width: 4, height: 4, depth: 1, row_pitch: 256 };
+        let whole = |resource: This| Location { resource, kind: 0, footprint: rows(B4G4R4A4) };
+        let from_buffer = Location { resource: source, kind: 1, footprint: rows(B4G4R4A4) };
+        type Region = extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        type Whole = extern "system" fn(This, This, This);
+        let counts = || crate::list::UNLIKE_COPIES.each_ref().map(|c| c.load(Relaxed));
+        let before = counts();
+        // The title's bytes into the target, a texture of the title's format
+        // into the target, and the target into such a texture.
+        slot::<Region>(list, 0x80)(list, &whole(target), 0, 0, 0, &from_buffer, null.cast());
+        slot::<Whole>(list, 0x88)(list, target, plain);
+        slot::<Whole>(list, 0x88)(list, plain, target);
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        let after = counts();
+        // (At least: the counts are the process's, and tests run side by side.)
+        let grew = |kind: usize| after[kind] > before[kind];
+        assert!(grew(1), "the copy from a buffer into the stand-in was not counted: {before:?} {after:?}");
+        assert!(grew(0), "the copy from a texture into the stand-in was not counted: {before:?} {after:?}");
+        assert!(grew(2), "the copy out of the stand-in was not counted: {before:?} {after:?}");
+
+        // The target on the host, as 8-bit RGBA rows.
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a readback buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 1024,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .unwrap();
+        }
+        let readback = readback.unwrap();
+        let back = host.new_list().unwrap();
+        let (_, state) = host_transition(target, 0x800).unwrap();
+        use windows::core::Interface;
+        let out_to = Location { resource: readback.as_raw().cast_const().cast(), kind: 1, footprint: rows(RGBA8) };
+        let out_from = Location { resource: host_target.as_raw().cast_const().cast(), kind: 0, footprint: rows(RGBA8) };
+        // SAFETY: an open list, live resources, locations in the host layout.
+        unsafe {
+            back.list.ResourceBarrier(&[crate::host::transition(
+                host_target,
+                D3D12_RESOURCE_STATES(state as i32),
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            back.list.CopyTextureRegion((&raw const out_to).cast(), 0, 0, 0, (&raw const out_from).cast(), None);
+        }
+        back.close();
+        host.execute(&[&back]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
+        let read = unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped)).unwrap();
+            std::slice::from_raw_parts(mapped.cast::<u8>(), 1024)
+        };
+        let arrived = (0..4).all(|row| read[row * 256..][..16] == converted[row]);
+        assert!(!arrived, "the title's texels reached the stand-in target: the skip is gone, assert the conversion here");
+        eprintln!(
+            "skipped and counted on this host: {:?} -> {:?}; the target's first row reads {:02x?}, the title sent {:02x?}",
+            before,
+            after,
+            &read[..16],
+            converted[0]
+        );
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin

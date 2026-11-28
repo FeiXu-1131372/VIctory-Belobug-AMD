@@ -125,8 +125,10 @@ enum Command {
     ///
     /// Pipelines that crash or hang the compiler are listed in `warm-bad.txt`
     /// with the current fingerprint and retried automatically after a driver
-    /// or translator change. Set `VICTORY_WARM_BAD=0` to ignore `warm-bad.txt`
-    /// for this invocation.
+    /// or translator change. One that only a run of the title listed is tried
+    /// once more here, in a process of its own, and taken off the list if it
+    /// is made. Set `VICTORY_WARM_BAD=0` to ignore `warm-bad.txt` for this
+    /// invocation.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).

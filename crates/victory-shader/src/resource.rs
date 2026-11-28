@@ -227,6 +227,7 @@ pub fn track(
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
+            t.guard.set(if GUARDS.get() { lanes.and_then(|l| l.guards[b][i]) } else { None });
             let fail = |what| ShaderError::Unsupported {
                 offset: inst.machine.offset,
                 what,
@@ -335,6 +336,7 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    t.guard.set(None);
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -413,6 +415,32 @@ struct Tracer<'a> {
     rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<usize>>,
+    /// With [`with_guards`]: the guard of the instruction being traced, which holds in
+    /// every lane that runs it.
+    guard: std::cell::Cell<Option<Bool>>,
+}
+
+thread_local! {
+    /// See [`with_guards`].
+    static GUARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `track` with the guard of a vector instruction counted among what its lanes are
+/// known to satisfy, beside what holds where its block is entered ([`Structured::reach`]).
+///
+/// A program without its early-outs or skips (`ir::without_early_outs`, `ir::without_skips`:
+/// the forms a console wave64 compute program takes on a host of 32-lane waves) is walked by
+/// lanes whose EXEC bit is clear, and those arrive at a join over the edge on which the
+/// console's wave, with no lane left, loaded or built no descriptor
+/// ([`Tracer::only_edge`]). They do not run the guarded access, so they read no
+/// descriptor there: the lanes that do are the ones the original program had there.
+/// Only for those forms: tracing a program as it stands asks nothing new, so no program
+/// that is not retried on such a host changes.
+pub(crate) fn with_guards<R>(track: impl FnOnce() -> R) -> R {
+    let before = GUARDS.replace(true);
+    let result = track();
+    GUARDS.set(before);
+    result
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -480,6 +508,7 @@ impl<'a> Tracer<'a> {
             meets: Default::default(),
             rpo,
             at: Default::default(),
+            guard: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -1129,8 +1158,10 @@ impl<'a> Tracer<'a> {
         {
             words = raw.to_vec();
         }
-        // Only the lanes that reach the access read the descriptor.
+        // Only the lanes that reach the access read the descriptor (and of those only the
+        // ones that run it, [`with_guards`]).
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        known.extend(self.guard.get().map(|g| (g, true)));
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
@@ -1283,6 +1314,7 @@ impl<'a> Tracer<'a> {
             return t;
         };
         let mut known = vec![(lanes.reach[at], true)];
+        known.extend(self.guard.get().map(|g| (g, true)));
         for _ in 0..MAX_JOINS {
             let Term::Value(v) = t else { break };
             let Some((block, i)) = self.phis[v.0 as usize] else {

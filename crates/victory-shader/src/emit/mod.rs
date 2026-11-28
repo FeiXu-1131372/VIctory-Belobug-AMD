@@ -123,7 +123,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, constants_raw_in_slot, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -469,6 +469,18 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_waved(c, native, p, st, io, res).map(|(shader, _)| shader)
+}
+
+/// [`emit`], and the wave size the translated program requires of the host.
+fn emit_waved(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -516,33 +528,83 @@ pub fn emit(
         };
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
-        let form = |p: Option<ir::Program>| {
-            p.and_then(|p| {
-                let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
-                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-                Some((p, st, io, res))
-            })
+        // (`VICTORY_WAVE_WHY=1` also says why a form is not there: the program has no such
+        // branch, or the form stops at an earlier stage.)
+        let form = |name: &str, p: Option<ir::Program>| {
+            let Some(p) = p else {
+                if why {
+                    eprintln!("WAVE64-RETRY {name}: no such form (nothing to leave out)");
+                }
+                return None;
+            };
+            // The lanes that would have left walk these forms with EXEC clear: a guarded
+            // access is traced for the lanes that run it (`resource::with_guards`), or the
+            // form stops at a descriptor the console loads inside a skip and uses after it
+            // (the 16 x 16 mip prefilter, whose forms did not exist for that and whose
+            // 64-lane waves a 32-lane card refuses). `VICTORY_WAVE_GUARDS=0`: traced as
+            // before, for a comparison. Only these forms, so only on a host of 32-lane waves.
+            let guards = std::env::var_os("VICTORY_WAVE_GUARDS").is_none_or(|v| v != "0");
+            let stages = || -> Result<_, ShaderError> {
+                let st = structure::structure(&p)?;
+                let io = io::raise(&p, native)?;
+                let track = || resource::track(&p, &native.layout, native.stage, Some(&st));
+                let res = if guards { resource::with_guards(track) } else { track() }?;
+                Ok((st, io, res))
+            };
+            match stages() {
+                Ok((st, io, res)) => Some((p, st, io, res)),
+                Err(e) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY {name}: no such form ({e})");
+                    }
+                    None
+                }
+            }
         };
         let forms = [
-            ("without early-outs", form(ir::without_early_outs(p))),
-            ("without skips", form(ir::without_skips(p, false))),
+            ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
+            ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // `VICTORY_WAVE_WIDE` ([`WideForm::of`]): where the form with wave-wide branches
+        // stands among the forms tried for a console wave run as two host waves. It puts
+        // group barriers inside branches and loops, and runs 121-124 lost the card in a
+        // submission of two programs that had just moved to it (`ptfx_CS_lightAtlas_Sprite`
+        // and `_Trail`), so it no longer comes before the approximate forms unless asked for
+        // (`=1`). Unset, it comes after all of them, and only for a program that has no
+        // translation of any kind otherwise (the upscaler's stages, which wait for each other
+        // in a loop over a lane mask where not every lane runs): no program that had a
+        // translation changes its form. `=2`: after all of them too, and also for the
+        // programs that translate for 64-lane waves only, which such a host has no pipeline
+        // for (it refuses `WaveSize(64)`); asked for, not the rule, until a run has shown
+        // their pictures: another fork found whole tiles of open water dark with the water
+        // light's two tiled programs in this form (trustno1-coder/VIctory-NVIDIA 35c1560).
+        // `=0`: never. The 32-lane programs' form below, which has no barrier, stays on.
+        let wide_form = WideForm::of(std::env::var_os("VICTORY_WAVE_WIDE").as_deref());
+        #[cfg(all(test, windows))]
+        let wide_form = TEST_WIDE_FORM.get().unwrap_or(wide_form);
+        let wide_on = wide_form == WideForm::First;
+        // The form without skips, scalars followed, once it was made (below).
+        let mut deep = None;
+        // The program with the per-lane branches around its cross-lane code taken wave-wide
+        // ([`widen`]), from the form of it with the fewest of those branches left.
+        let wide = |deep: &Option<(ir::Program, structure::Structured, io::Io, resource::Resources)>| {
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            bases.into_iter().flatten().next().map(|base| widen(c, native, base, why))
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -553,30 +615,23 @@ pub fn emit(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+                deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
-                        report("wave-wide branches", &again);
-                        if done(&again) {
-                            return again.map(|(shader, _)| shader);
-                        }
+                if wide_on
+                    && let Some(again) = wide(&deep)
+                {
+                    report("wave-wide branches", &again);
+                    if done(&again) {
+                        return again;
                     }
                 }
                 if strict {
@@ -593,7 +648,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -601,7 +656,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -613,15 +668,26 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
+            }
+        }
+        // Nothing gave the program waves of 32: on this host it has no pipeline (the card
+        // refuses `WaveSize(64)`) or no translation. The exact form with wave-wide branches
+        // is then the one left (see `wide_form` above).
+        if (wide_form == WideForm::Last || wide_form == WideForm::Needed && original.is_err())
+            && let Some(again) = wide(&deep)
+        {
+            report("wave-wide branches (nothing else gave waves of 32)", &again);
+            if done(&again) {
+                return again;
             }
         }
     }
@@ -642,10 +708,25 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
+    // A program still for waves of 64 lanes has no pipeline on a host of 32-lane waves: the
+    // driver refuses `WaveSize(64)` (E_INVALIDARG from an NVIDIA card, seven compute
+    // pipelines in the first runs there). It is refused here, where the reason can be said,
+    // and no pipeline is asked for. (From trustno1-coder/VIctory-NVIDIA 3bcc96f, codec_d.)
+    let supported = |(shader, wave): (HostShader, Option<u32>)| {
+        if wave == Some(64) && lower::host_max_wave() == 32 {
+            Err(ShaderError::Unsupported {
+                offset: 0,
+                what: lower::NO_WAVES_OF_32,
+            })
+        } else {
+            Ok((shader, wave))
+        }
+    };
+    let original = original.and_then(supported);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
-    if !matches!(original, Err(ShaderError::Unsupported { .. })) {
+    // (Not one that translates, for waves this host does not have.)
+    if !matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what != lower::NO_WAVES_OF_32) {
         return original;
     }
     let edges = threading::constant_edges(p, st);
@@ -656,7 +737,39 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// Where the form with wave-wide branches ([`widen`]) stands among the forms tried for a
+/// console wave64 compute program on a host of 32-lane waves (`VICTORY_WAVE_WIDE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WideForm {
+    /// `=1`: before any approximate form.
+    First,
+    /// `=2`: after every other form, for the programs none of them gives waves of 32.
+    Last,
+    /// Unset (or any other value): after every other form, for the programs that have no
+    /// translation at all without it.
+    Needed,
+    /// `=0`: not at all.
+    Off,
+}
+
+impl WideForm {
+    fn of(switch: Option<&std::ffi::OsStr>) -> WideForm {
+        match switch.and_then(|v| v.to_str()) {
+            Some("1") => WideForm::First,
+            Some("2") => WideForm::Last,
+            Some("0") => WideForm::Off,
+            _ => WideForm::Needed,
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// A test's `VICTORY_WAVE_WIDE` for its own thread.
+    static TEST_WIDE_FORM: std::cell::Cell<Option<WideForm>> = const { std::cell::Cell::new(None) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -2480,6 +2593,184 @@ mod tests {
             // The UAV is written where the program reads it: its twin with the switch.
             let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
             assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// Renderer port 5 on a host without raw twins (`VICTORY_PORT_CBV_SLOT=1`):
+    /// a table's constant buffer is read as raw bytes through its slot
+    /// itself, which holds a raw view of the bytes (no twin exists). Without
+    /// the switch such a host's translation of the program is what it is
+    /// without the port: the slot is read as a constant buffer view. And
+    /// where the host has twins the switch changes nothing: the twin is read.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_through_their_own_slot_without_twins() {
+        // (The program of `table_constant_buffers_read_as_raw_bytes_through_their_twins`.)
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504,
+            0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v1, s<s>; buffer_store_dword v1, s[12:15], offset 4 * out
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // Where the twins start in the one case that has them: the constant buffer's (slot 0)
+        // is 2, the UAV's (1) 3.
+        const TWINS: u32 = 2;
+        // `native` translated with the port on or off, the twins starting at `twins` (0: none),
+        // and the switch on or off.
+        let lowered_of = |native: &super::NativeProgram, port: bool, twins: u32, in_slot: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(port));
+            super::shader::RAW_VIEWS_HERE.set(Some(twins));
+            super::shader::CONSTANTS_RAW_IN_SLOT_HERE.set(Some(in_slot));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            super::shader::CONSTANTS_RAW_IN_SLOT_HERE.set(None);
+            l
+        };
+        let lowered = |port: bool, twins: u32, in_slot: bool| lowered_of(&native, port, twins, in_slot);
+        let (off, on, twinned) = (lowered(true, 0, false), lowered(true, 0, true), lowered(true, TWINS, true));
+        // The default: this program has no root constant buffer, so the port alone changes
+        // nothing of it on a host without twins. (Not `assert_eq!`: it would print both.)
+        assert!(lowered(false, 0, false).dxil == off.dxil, "without the switch: as without the port");
+        assert!(off.dxil != on.dxil, "the switch changes the translation");
+        assert!(lowered(true, TWINS, false).dxil == twinned.dxil, "with twins the switch changes nothing");
+        // A table the program declares no constant buffer in is not made afresh by the host:
+        // its slots are the title's, which keep their constant buffer views, and the switch
+        // changes nothing of what reads them.
+        let mut undeclared = native.clone();
+        undeclared.used.retain(|u| u.kind != crate::ResourceType::Cbv);
+        assert!(
+            lowered_of(&undeclared, true, 0, false).dxil == lowered_of(&undeclared, true, 0, true).dxil,
+            "a table without a declared constant buffer: the switch changes nothing"
+        );
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // What the host has in the table's slots (0 the constant buffer's, 1 the UAV's), and
+        // past them the twins where there are any: the slot itself holds the bytes where
+        // there are none, as a constant buffer view or with the switch as a raw view.
+        let raw = super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw };
+        let cases = [
+            ("no twins, switch off", off, vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)]),
+            ("no twins, switch on", on, vec![raw, super::host::View::RawUav(8)]),
+            (
+                "twins, switch on",
+                twinned,
+                vec![
+                    super::host::View::Cbv(&other),
+                    super::host::View::RawUav(8),
+                    super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw },
+                    super::host::View::RawUav(8),
+                ],
+            ),
+        ];
+        for (case, l, views) in cases {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let Ok(host) = super::host::Host::new(true) else {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return;
+            };
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &super::host::Dispatch {
+                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            // The UAV is written where the program reads it: its twin where there are twins.
+            let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
+            eprintln!("{case}: {got:x?}");
+            assert_eq!(got.as_deref(), Some(&want[..]), "{case}: {out:x?}");
+        }
+    }
+
+    /// `VICTORY_PORT_CBV_SLOT=1`: a constant buffer's source is read as raw
+    /// bytes through its slot when every leaf is a slot the host makes afresh,
+    /// as a constant buffer when none is, and has no translation when only
+    /// some are: one read cannot be of both kinds.
+    #[test]
+    fn a_constant_buffer_chosen_between_kinds_of_slot_is_refused_in_the_slot_route() {
+        let of = |leaves: &[bool]| super::lower::slots_made_afresh(leaves.iter().copied());
+        assert_eq!(of(&[true]), Ok(true));
+        assert_eq!(of(&[true, true, true]), Ok(true));
+        assert_eq!(of(&[false]), Ok(false));
+        assert_eq!(of(&[false, false]), Ok(false));
+        // (No leaf at all: nothing the host makes, so not raw.)
+        assert_eq!(of(&[]), Ok(false));
+        for mixed in [&[true, false][..], &[false, true], &[true, true, false]] {
+            let refused = of(mixed).unwrap_err();
+            assert!(refused.contains("VICTORY_PORT_CBV_SLOT"), "{refused}");
         }
     }
 

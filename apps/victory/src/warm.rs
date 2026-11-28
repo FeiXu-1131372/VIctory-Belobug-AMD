@@ -69,22 +69,30 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad: HashSet<String> = if known::bad_list_disabled() {
-        HashSet::new()
+    let listed_bad = if known::bad_list_disabled() {
+        known::BadKeys::default()
     } else {
         let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
-        known::parse_bad_keys(&text, &fingerprint)
+        known::parse_bad(&text, &fingerprint)
     };
+    // What only a run listed is tried once more here, where a compiler that crashes ends a
+    // process of ours and not the title's (`known::BadKeys::in_a_run`): made, it comes off
+    // the list; ending its process too, it is listed again below, for good.
+    let (bad, in_a_run) = retried_here(listed_bad);
+    for key in &in_a_run {
+        done.remove(key.as_str());
+    }
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad{}; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
+        if in_a_run.is_empty() { String::new() } else { format!(" and {} a run listed, tried again here", in_a_run.len()) },
         all.len()
     );
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -108,6 +116,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
+            if in_a_run.contains(&keys[n]) {
+                // (the compiler did not crash on it here: off the list again)
+                println!("pipeline {n} {}: a run listed it; made here in {ms:.0} ms", keys[n]);
+                let _ = writeln!(lock(&bad_out), "{}", known::format_made_entry(&keys[n], &fingerprint));
+            }
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
         },
         |n, why| {
@@ -130,6 +143,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     Ok(())
+}
+
+/// The listed pipelines `victory warm` leaves alone, and those it tries again because only
+/// a run listed them.
+fn retried_here(listed: known::BadKeys) -> (HashSet<String>, HashSet<String>) {
+    let known::BadKeys { mut all, in_a_run } = listed;
+    all.retain(|key| !in_a_run.contains(key));
+    (all, in_a_run)
 }
 
 fn run_batches(
@@ -395,13 +416,21 @@ mod tests {
              {k_legacy_bad} legacy crash\n"
         );
         let bad = known::parse_bad_keys(&bad_text, "1111111111111111");
-        assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
+        assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad.clone()]));
 
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
         assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
         assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
         assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        // What only a run listed is not left alone here: it is tried again (index 1), and
+        // the list keeps what `victory warm` itself listed.
+        let run_entry = known::format_bad_entry(&k_bad_current, "1111111111111111", &format!("{}: [compute x]", known::IN_A_RUN));
+        let listed = known::parse_bad(&format!("{run_entry}\n{k_legacy_bad} legacy crash\n"), "1111111111111111");
+        let (left_alone, tried_again) = retried_here(listed);
+        assert_eq!(left_alone, HashSet::from([k_legacy_bad.clone()]));
+        assert_eq!(tried_again, HashSet::from([k_bad_current.clone()]));
+        assert_eq!(select_pipelines(&keys, &done, &left_alone, &early, false, false, None), vec![1, 4, 2]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
             select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),

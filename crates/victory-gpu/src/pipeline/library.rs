@@ -255,6 +255,69 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipelines this thread makes while the guard lives have static
+/// samplers (`samplers`): on an NVIDIA card with
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=0` they are made, never loaded from or
+/// stored in the library. Off by default until a run measures it: the first
+/// run with it compiles every such pipeline the title asks for.
+///
+/// Ported from readmet3xt-lab's fork (github trustno1-coder/VIctory-NVIDIA,
+/// commit 7fa0e95, 2026-11-26), where it is measured on an RTX 4070 SUPER;
+/// gated on the vendor here, which that commit is not. Why, as that commit
+/// found: the driver keeps static samplers in a table of its own and puts
+/// their places in that table into the compiled pipeline. A pipeline loaded
+/// from the library in another process keeps the places of the process that
+/// stored it; where that process made other static samplers first, they are
+/// other samplers. There, a pipeline with a point, a linear and a trilinear
+/// sampler, stored and then loaded in a process that had made ten other
+/// static samplers first, sampled a 3D table unfiltered; made in that
+/// process, filtered. In the title the colour-grading composite so loaded
+/// gave posterized light with green and magenta fringes. Any loaded pipeline
+/// with static samplers may read through another's: other filters, address
+/// modes, levels and comparisons. Not measured on this card. The cost: such
+/// pipelines are compiled every run, from the driver's own cache on disk.
+/// AMD keeps the library for them, as before (not known to be affected).
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept() && nvidia()))
+}
+
+/// While it lives, the pipelines this thread makes skip the library if they
+/// have static samplers ([`with_static_samplers`]); the setting before it
+/// comes back when it is dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// Whether pipelines with static samplers are loaded from and stored in the
+/// library on NVIDIA too, as before: unless `VICTORY_LIBRARY_STATIC_SAMPLERS=0`.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_none_or(|v| v != "0"))
+}
+
+/// Whether the host card is an NVIDIA one (vendor 0x10de); asked once.
+fn nvidia() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+        let Some(host) = crate::host::host() else { return false };
+        // SAFETY: plain queries.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x10de)
+        }
+    })
 }
 
 /// Names the pipeline this thread makes next.
@@ -525,7 +588,7 @@ pub(crate) fn pipeline(
         create()
     };
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -793,6 +856,32 @@ pub(crate) fn note_used(key: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A pipeline with static samplers is made, not looked up in the library,
+    /// while the guard says so; the guard gives the setting back (after
+    /// readmet3xt-lab's test in 7fa0e95, the thread's setting set directly
+    /// here since the vendor gate needs an NVIDIA card).
+    #[test]
+    fn pipelines_with_static_samplers_skip_the_library() {
+        let looked = std::cell::Cell::new(false);
+        let before = STATIC_SAMPLERS.replace(true);
+        let made = pipeline(
+            "with static samplers",
+            |_, _| {
+                looked.set(true);
+                Err(windows::core::Error::empty())
+            },
+            || Err(windows::core::Error::empty()),
+        );
+        assert!(made.is_err());
+        assert!(!looked.get(), "the library was asked");
+        {
+            let _off = with_static_samplers(false);
+            assert!(!STATIC_SAMPLERS.get());
+        }
+        assert!(STATIC_SAMPLERS.get(), "the guard gave the setting back");
+        STATIC_SAMPLERS.set(before);
+    }
+
     use super::*;
 
     #[test]

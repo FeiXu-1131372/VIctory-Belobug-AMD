@@ -1378,3 +1378,414 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+/// `native` as [`super::emit`] translates it for a host of 32-lane waves, with every form it
+/// tries there and the switches as they stand, and the wave size the result asks for.
+fn emitted_on_32(native: &NativeProgram) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emitted_on_32_with(native, None)
+}
+
+/// [`emitted_on_32`] with `VICTORY_WAVE_WIDE` as `wide` says, when it says.
+fn emitted_on_32_with(
+    native: &NativeProgram,
+    wide: Option<super::WideForm>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let p = crate::spill::build(native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let form = super::TEST_WIDE_FORM.get();
+    if wide.is_some() {
+        super::TEST_WIDE_FORM.set(wide);
+    }
+    let out = super::emit_waved(&c, native, &p, &st, &io, &res);
+    super::TEST_WIDE_FORM.set(form);
+    lower::TEST_HOST_WAVE.set(was);
+    out
+}
+
+/// The first 64 dwords of the UAV after `shader` ran once on a hardware device whose waves
+/// have 32 lanes at most, with the root constants `s0`, `s1`; None (and a line) elsewhere.
+fn on_a_32_lane_card(shader: &HostShader, constants: [u32; 2]) -> Option<Vec<u32>> {
+    {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return None;
+        };
+        if !host.runs_wave32() || host.translation_caps().is_none_or(|(lanes, _)| lanes != 32) {
+            eprintln!("not a host of 32-lane waves; not run");
+            return None;
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    whole_uav(shader, constants, 64)
+}
+
+/// One console wave of 64 threads that waits as an upscaler's programs wait for the stage
+/// before them (`some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on`), here where not
+/// every lane runs: the threads below s0 go round a loop until every one of them still there
+/// has seen its flag (lane n in round n / 4) or s1 rounds have passed, the even lanes once
+/// and the odd ones twice, and every thread stores the rounds the wave went.
+/// The wave goes round together, so the count is one number for the 64 lanes: a half of the
+/// wave on its own would leave when its own lanes are served.
+fn waiting_program() -> NativeProgram {
+    let inner = [
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0xD4C1_0014,
+        0x0002_0410, // v_cmp_lt_u32 s[20:21], s16, v2 (still waiting)
+        0x8794_7E14, // s_and_b64 s[20:21], s[20:21], exec
+        0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+        0x8010_8110, // s_add_u32 s16, s16, 1
+        0xBF09_0110, // s_cmp_ge_u32 s16, s1
+        0x8596_80C1, // s_cselect_b64 s[22:23], -1, 0
+        0x8B94_1416, // s_orn2_b64 s[20:21], s[22:23], s[20:21]
+    ];
+    let mut outer = vec![0xBE90_0380]; // s_mov_b32 s16, 0
+    outer.extend_from_slice(&inner);
+    outer.push(0xBF84_0000 | (0x1_0000 - (inner.len() as u32 + 1))); // s_cbranch_scc0 to the inner loop
+    outer.extend_from_slice(&[
+        0x8011_1011, // s_add_u32 s17, s17, s16
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA2_0B06, // v_cmpx_lt_u32 exec, v6, v5 (the lanes that are done)
+        0xBE92_3A12, // s_andn2_wrexec_b64 s[18:19], s[18:19] (the others stay)
+    ]);
+    outer.push(0xBF85_0000 | (0x1_0000 - (outer.len() as u32 + 1))); // s_cbranch_scc1 to the outer loop
+    let mut body = vec![
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1 (the lane's number)
+        0xBE91_0380, // s_mov_b32 s17, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x2C04_0282, // v_lshrrev_b32 v2, 2, v1
+        0x360C_0281, // v_and_b32 v6, 1, v1
+        0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0
+        0xBF88_0000 | outer.len() as u32, // s_cbranch_execz past the loops
+    ];
+    body.extend_from_slice(&outer);
+    body.extend_from_slice(&[
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E06_0211, // v_mov_b32 v3, s17
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000,
+        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ]);
+    native(&body)
+}
+
+/// What [`waiting_program`] stores on the console.
+fn rounds_waited(below: u32, limit: u32) -> u32 {
+    let rounds = |odd: bool| {
+        (0..below.min(64)).filter(|t| !odd || t & 1 == 1).map(|t| (t >> 2) + 1).max().map_or(0, |n| n.min(limit.max(1)))
+    };
+    rounds(false) + rounds(true)
+}
+
+/// On a host of 32-lane waves the two halves of the wave of [`waiting_program`] must ask
+/// each other "is some lane still waiting", inside a loop only some lanes run. Lane by lane
+/// that has no translation (the halves cannot meet there); with the loops taken by the whole
+/// wave it has, and that form is what such a host gets when nothing else gives the program
+/// waves of 32 (the card refuses `WaveSize(64)`), unless `VICTORY_WAVE_WIDE=0`.
+#[test]
+fn a_wave_that_waits_where_not_every_lane_runs_goes_round_together_on_a_32_lane_host() {
+    let native = waiting_program();
+    assert_eq!(rounds_waited(33, 100), 17, "lane 32 keeps the lower half waiting");
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask exchanged where not every lane runs"),
+        "{:?}",
+        per_lane.err()
+    );
+    lower::take_needs();
+    // (a host of 64-lane waves keeps the console's waves, as before)
+    assert_eq!(on_64_lanes(&native, &p).stage, HwStage::Cs);
+    let emitted = emitted_on_32(&native);
+    if std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "0") {
+        assert!(emitted.is_err(), "the switch leaves the program without a translation");
+        return;
+    }
+    let (shader, wave) = emitted.unwrap_or_else(|e| panic!("emit: {e}"));
+    assert_eq!(wave, Some(32), "waves the card takes");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for (below, limit) in [(0u32, 9u32), (1, 9), (2, 9), (33, 100), (40, 100), (64, 100), (64, 5), (64, 0), (5, 1)] {
+        let Some(out) = on_a_32_lane_card(&shader, [below, limit]) else { return };
+        assert_eq!(out, [rounds_waited(below, limit); 64], "{below} lanes wait, at most {limit} rounds");
+    }
+    eprintln!("ran on a 32-lane hardware device: every lane stored the rounds the whole wave went");
+}
+
+/// One console wave of 64 threads with LDS, in the shape of the particle and water programs
+/// a 32-lane card refused. The threads clear a flag; the threads below s0 raise it, read it
+/// back and write it again inside their branch, which also sets a scalar that is read after
+/// the branch (so the branch cannot be left out); every thread then reads the flag and stores
+/// it plus one, the threads below s0 plus that scalar too.
+fn flag_and_scalar_program() -> NativeProgram {
+    flag_and_scalar_in(64)
+}
+
+/// [`flag_and_scalar_program`] in a group of `threads` threads; past one console wave it
+/// also counts lanes over the wave, so that it needs the console's waves.
+fn flag_and_scalar_in(threads: u32) -> NativeProgram {
+    let mut body = Vec::new();
+    if threads > 64 {
+        body.extend_from_slice(&[
+            0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+            0x0001_007E,
+        ]);
+    }
+    body.extend_from_slice(&[
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBE86_0380, // s_mov_b32 s6, 0
+    ]);
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 9, 9)); // ds_write_b32 v9, v9
+    let mut branch = vec![
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBE86_0385, // s_mov_b32 s6, 5
+    ];
+    branch.extend_from_slice(&ds(DS_WRITE_B32, 0, 9, 2)); // ds_write_b32 v9, v2
+    branch.extend_from_slice(&ds(DS_READ_B32, 3, 9, 0)); // ds_read_b32 v3, v9
+    branch.push(0x4A06_0681); // v_add_nc_u32 v3, 1, v3
+    branch.extend_from_slice(&ds(DS_WRITE_B32, 0, 9, 3)); // ds_write_b32 v9, v3
+    body.extend_from_slice(&[
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | branch.len() as u32, // s_cbranch_execz past the branch
+    ]);
+    body.extend_from_slice(&branch);
+    body.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    body.extend_from_slice(&ds(DS_READ_B32, 5, 9, 0)); // ds_read_b32 v5, v9
+    body.extend_from_slice(&[
+        0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0
+        0x7E0E_0206, // v_mov_b32 v7, s6
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x4A0A_0B07, // v_add_nc_u32 v5, v7, v5
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 1, // buffer_store_dword v5, v1, s[8:11], 0 offen
+    ]);
+    let mut native = native_of(&body, true, threads);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// [`flag_and_scalar_program`] reads and writes shared memory in a branch only some lanes
+/// run, where the two halves of the wave cannot meet lane by lane: it keeps its 64-lane
+/// waves, which a host of 32-lane waves refuses (the pipeline is not made), so
+/// [`super::emit`] refuses it for such a host. With `VICTORY_WAVE_WIDE=2` it gets the form
+/// with the branch taken by the whole wave, where the halves do meet, once nothing else gave
+/// it waves of 32.
+#[test]
+fn shared_memory_read_and_written_where_not_every_lane_runs_gets_waves_of_32_when_asked() {
+    let native = flag_and_scalar_program();
+    assert_eq!(flag_wave(&native), Some(64), "lane by lane: the console's waves");
+    for unasked in [super::WideForm::Needed, super::WideForm::Off] {
+        let r = emitted_on_32_with(&native, Some(unasked));
+        assert!(
+            matches!(&r, Err(ShaderError::Unsupported { what, .. }) if *what == lower::NO_WAVES_OF_32),
+            "{unasked:?}: {:?}",
+            r.map(|(_, wave)| wave)
+        );
+    }
+    let emitted = emitted_on_32_with(&native, Some(super::WideForm::Last));
+    let (shader, wave) = emitted.unwrap_or_else(|e| panic!("emit: {e}"));
+    assert_eq!(wave, Some(32), "waves the card takes");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for active in [0u32, 1, 31, 32, 33, 63, 64] {
+        let Some(out) = on_a_32_lane_card(&shader, [active, 0]) else { return };
+        // (the flag is 2 once a lane was in the branch: every lane there read 1 and wrote 2)
+        let expected: Vec<u32> =
+            (0..64).map(|t| if active == 0 { 1 } else if t < active { 8 } else { 3 }).collect();
+        assert_eq!(out, expected, "{active} lanes in the branch");
+    }
+    eprintln!("ran on a 32-lane hardware device: every thread read the flag the branch left");
+}
+
+#[test]
+fn the_wave_wide_form_comes_last_unless_the_switch_says_otherwise() {
+    use std::ffi::OsStr;
+    assert_eq!(super::WideForm::of(None), super::WideForm::Needed);
+    assert_eq!(super::WideForm::of(Some(OsStr::new("1"))), super::WideForm::First);
+    assert_eq!(super::WideForm::of(Some(OsStr::new("2"))), super::WideForm::Last);
+    assert_eq!(super::WideForm::of(Some(OsStr::new("0"))), super::WideForm::Off);
+    assert_eq!(super::WideForm::of(Some(OsStr::new(""))), super::WideForm::Needed);
+}
+
+/// One console wave of 64 threads in the shape of the title's 16 x 16 mip prefilter: the
+/// threads at or past s0 leave at once (an early-out), and the console loads the UAV's
+/// descriptor inside a branch that is skipped when no lane is left, over registers that
+/// hold plain numbers until then. The threads below s0 then OR their bits (thread t holds
+/// `1 << (t >> 1)`) over the wave and store the result through that descriptor.
+fn skipped_load_program() -> NativeProgram {
+    let mut rest = vec![
+        0x8010_0100, // s_add_u32 s16, s0, s1
+        0x8011_0100, // s_add_u32 s17, s0, s1
+        0x8012_0100, // s_add_u32 s18, s0, s1
+        0x8013_0100, // s_add_u32 s19, s0, s1 (numbers, no descriptor)
+        0xBE94_2428, // s_and_saveexec_b64 s[20:21], s[40:41]
+        0xBF88_0002, // s_cbranch_execz over the load
+        0x3D << 26 | 0x02 << 18 | 16 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[16:19], s[4:5], 0
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+    ];
+    rest.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    rest.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 4 << 16, // buffer_store_dword v0, off, s[16:19], 0
+    ]);
+    let mut body = vec![
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+        0xBEA8_047E, // s_mov_b64 s[40:41], exec
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | rest.len() as u32, // s_cbranch_execz to the end
+    ];
+    body.extend_from_slice(&rest);
+    native(&body)
+}
+
+/// [`skipped_load_program`] on a host of 32-lane waves needs every lane at its wave OR, so
+/// it is taken without its early-out, and the lanes that would have left then walk the body
+/// with EXEC clear: they arrive after the skipped load over the edge where the registers
+/// still hold numbers. They do not run the store, which is guarded, so the descriptor is
+/// traced for the lanes that do (`resource::with_guards`); without that the form has no
+/// descriptor there and does not exist, and the program keeps the 64-lane waves a 32-lane
+/// card refuses, or takes group barriers it does not need.
+#[test]
+fn a_descriptor_loaded_inside_a_skip_is_traced_for_the_lanes_that_use_it() {
+    let native = skipped_load_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if what.ends_with("where not every lane runs")),
+        "{:?}",
+        per_lane.err()
+    );
+    lower::take_needs();
+    let form = ir::without_early_outs(&p).expect("the early-out is left out");
+    let st = structure::structure(&form).expect("structure");
+    let track = || resource::track(&form, &native.layout, native.stage, Some(&st));
+    let as_before = track();
+    assert!(
+        matches!(&as_before, Err(ShaderError::Unsupported { what, .. }) if *what == "a descriptor neither loaded nor built"),
+        "{:?}",
+        as_before.err()
+    );
+    resource::with_guards(track).expect("traced for the lanes that run the store");
+    // (the guard counts only inside `with_guards`)
+    assert!(track().is_err());
+    if std::env::var_os("VICTORY_WAVE_GUARDS").is_some_and(|v| v == "0") {
+        return;
+    }
+    let (shader, wave) = emitted_on_32(&native).unwrap_or_else(|e| panic!("emit: {e}"));
+    assert_eq!(wave, Some(32), "waves the card takes");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for (below, expected) in [(64u32, u32::MAX), (40, 0x000F_FFFF), (33, 0x0001_FFFF), (10, 0x1F), (1, 1), (0, 0)] {
+        let Some(out) = on_a_32_lane_card(&shader, [below, 0]) else { return };
+        assert_eq!(out[0], expected, "{below} threads stay");
+    }
+    eprintln!("ran on a 32-lane hardware device: the OR of both halves through the descriptor");
+}
+
+/// A console wave32 program with console lanes (`v_mbcnt`) in a group of several waves (32 x 2
+/// and others): thread (x, y) stores 1 at dword y * width + x. Every dword must be written:
+/// the threads the host's lanes are given are each of the group's once. A host need not give
+/// a host wave a 32-aligned run of flat thread ids (an NVIDIA card fills a 2-D group from
+/// 16 x 2 tiles), so the first flat id of a wave rounded down gave both waves of a 32 x 2
+/// group the same threads; on a host of 32-lane waves the waves of a group of more than one
+/// dimension take their threads from a counter of the group (`lower::ticket_on`). The count
+/// the rounding gives on this card is printed, and checked only for the groups of one
+/// dimension, which keep the rounding: it depends on the card.
+/// (From trustno1-coder/VIctory-NVIDIA 2dc3df1, regiumlepidi; from Vice-Tay c125c0c.)
+#[test]
+fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
+    for [width, height] in [[32u32, 2u32], [8, 8], [16, 4], [16, 16], [64, 2], [4, 16], [64, 1], [128, 1], [160, 1], [256, 1], [48, 1], [32, 4]] {
+        let words = [
+            0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+            0x0001_007E,
+            0x3408_0280 | width.trailing_zeros(), // v_lshlrev_b32 v4, log2(width), v1
+            0x4A08_0104,                          // v_add_nc_u32 v4, v4, v0
+            0x3408_0882,                          // v_lshlrev_b32 v4, 2, v4
+            0x7E0A_0281,                          // v_mov_b32 v5, 1
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+        ];
+        let mut native = native_of(&words, false, 64);
+        native.io = StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1 | 1 << 11, // 5 user SGPRs, thread ids x and y in v0, v1
+            threads: [width, height, 1],
+        });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let lower_with = |ticket: bool, host_wave: u32| {
+            let was = lower::TEST_TICKET_OFF.replace(!ticket);
+            let shader = lowered_on(&native, &p, &HashSet::new(), host_wave);
+            lower::TEST_TICKET_OFF.set(was);
+            shader.expect("lower")
+        };
+        let shader = lower_with(true, 32);
+        let old = lower_with(false, 32);
+        // (the counter for a group of several host waves and more than one dimension)
+        assert_eq!(shader.dxil != old.dxil, height > 1, "{width} x {height}");
+        // (a host of 64-lane waves is given what it was given)
+        assert_eq!(lower_with(true, 64).dxil, lower_with(false, 64).dxil);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let threads = width * height;
+        if on_a_32_lane_card(&shader, [0, 0]).is_none() {
+            return;
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let written = |shader: &HostShader| {
+            whole_uav(shader, [0, 0], threads).map(|out| (0..threads as usize).filter(|&i| out[i] == 1).count())
+        };
+        let Some(got) = written(&shader) else { return };
+        assert_eq!(got, threads as usize, "threads given of a {width} x {height} group");
+        if height > 1
+            && let Some(before) = written(&old)
+        {
+            eprintln!("{width} x {height}: every console thread given; the rounding on this device gives {before} of {threads}");
+        }
+    }
+}
+
+/// A console wave64 program that no form gives waves of 32 has no pipeline on a host of
+/// 32-lane waves (the driver refuses `WaveSize(64)`): it is refused with that reason, and
+/// translated as before for a host of 64-lane waves or one not known.
+/// (From trustno1-coder/VIctory-NVIDIA 3bcc96f, codec_d.)
+#[test]
+fn a_program_left_with_waves_of_64_is_refused_on_a_32_lane_host() {
+    // two console waves to a group: the form with wave-wide branches does not apply
+    let native = flag_and_scalar_in(128);
+    let r = emitted_on_32(&native);
+    assert!(
+        matches!(&r, Err(ShaderError::Unsupported { what, .. }) if *what == lower::NO_WAVES_OF_32),
+        "{:?}",
+        r.map(|(_, wave)| wave)
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(on_64_lanes(&native, &p).stage, HwStage::Cs);
+}

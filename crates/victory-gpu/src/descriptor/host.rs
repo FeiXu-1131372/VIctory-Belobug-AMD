@@ -1661,6 +1661,10 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
+        if !sampler {
+            // Renderer port 5: which way tables' constant buffers go here.
+            crate::port_cbv::say_path(raw != 0);
+        }
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
@@ -1686,7 +1690,9 @@ impl HostHeap {
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
+                // (`kept`: the title slots mirrored, for the run's record before
+                // any draw reaches past them; `scripts/metrics`.)
+                tracing::warn!(count, kept = null - extra, "host view heap capped at {size}; views past it read a null slot");
                 null - extra
             };
             match make(size) {
@@ -1919,6 +1925,13 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Whether the heap keeps raw twins of its slots: a view heap of a host
+    /// that has room for them ([`probe_view_limit`]). Without them
+    /// [`HostHeap::twin`] gives nothing for any slot.
+    pub(crate) fn has_twins(&self) -> bool {
+        self.raw != 0
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -3137,6 +3150,55 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        self.keep(index, Some(buffer.clone()));
+        true
+    }
+
+    /// Renderer port 5 on a host without raw twins (`VICTORY_PORT_CBV_SLOT=1`,
+    /// `crate::port_cbv::in_slot_on`): makes slot `index` (a dynamic one)
+    /// itself a raw view of the constant buffer of `size` bytes at `gpu` of
+    /// `buffer`, cut to whole dwords inside the buffer. Shaders translated
+    /// with the switch read a table's constant buffer as raw bytes through
+    /// its slot. The slot holds the buffer, title memory in place or the
+    /// list's copy alike (`VICTORY_SLOT_HOLDS=0` is not asked here, as it is
+    /// not in [`HostHeap::constant_raw_at`]).
+    ///
+    /// Whether the view was made. `false`, and the slot is left as it was: a
+    /// buffer that does not begin on 16 bytes or lies outside `buffer`, no
+    /// bytes, or a heap that has twins (its shaders read the twin, and the
+    /// slot stays a constant buffer view).
+    pub(crate) fn constant_raw_slot_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        let Some(host) = host() else { return false };
+        if self.sampler || self.has_twins() {
+            return false;
+        }
+        // SAFETY: a live buffer.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
+            return false;
+        };
+        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+        if bytes == 0 {
+            return false;
+        }
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; the range lies in the live buffer.
+        unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index)) };
+        self.put(index);
+        // After the descriptor: what the slot showed is let go when nothing
+        // shows it any more.
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -5373,6 +5435,46 @@ mod tests {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// Renderer port 5 in the slot itself (`VICTORY_PORT_CBV_SLOT=1`): a
+    /// slot is made a raw view of a constant buffer that begins on 16 bytes
+    /// inside its buffer, and of no other; and never on a heap with raw
+    /// twins, whose shaders read the twin.
+    #[test]
+    fn constant_raw_slot_at_takes_what_a_raw_view_can_show() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        const WIDTH: u64 = 1 << 16;
+        let (buffer, _) = host.upload_buffer(WIDTH).expect("an upload buffer");
+        // SAFETY: a live upload buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let index = heap.dynamic(1).expect("a dynamic slot");
+        if heap.has_twins() {
+            assert!(!heap.constant_raw_slot_at(index, &buffer, gpu, 480), "refused on a heap with twins");
+            eprintln!("this host's view heaps have raw twins: constant_raw_slot_at refuses, and the rest is not run");
+            return;
+        }
+        assert!(heap.kept_in(index).is_none());
+        // Where no raw view can be, and the slot is left as it was.
+        assert!(!heap.constant_raw_slot_at(index, &buffer, gpu + 8, 480), "8 bytes off");
+        assert!(!heap.constant_raw_slot_at(index, &buffer, gpu + WIDTH, 480), "past the buffer's end");
+        assert!(!heap.constant_raw_slot_at(index, &buffer, gpu - 16, 480), "before the buffer");
+        assert!(!heap.constant_raw_slot_at(index, &buffer, gpu + 16, 0), "no bytes");
+        assert!(heap.kept_in(index).is_none());
+        // On 16 bytes in the buffer; a view that would reach past its end is
+        // cut to what is left.
+        assert!(heap.constant_raw_slot_at(index, &buffer, gpu, 480));
+        assert!(heap.constant_raw_slot_at(index, &buffer, gpu + 16, 480), "on 16 bytes");
+        assert!(heap.constant_raw_slot_at(index, &buffer, gpu + WIDTH - 16, 480), "the last 16 bytes");
+        assert!(heap.kept_in(index).is_some(), "the slot holds the buffer");
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("constant_raw_slot_at on a view heap without raw twins: made on 16 bytes, refused elsewhere");
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

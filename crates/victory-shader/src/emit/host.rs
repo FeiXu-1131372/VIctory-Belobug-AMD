@@ -155,6 +155,52 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
     }
 }
 
+/// The PCI vendor of the adapter [`create_preferred_device`] would choose,
+/// found without making a device (only asking whether one could be made), so
+/// that settings read before the device exists (and before the debug layer is
+/// set up) can depend on the card. The shader model check of the high
+/// performance walk needs a device and is left out: on a machine with two
+/// hardware adapters of 12_0 where the first lacks SM 6.6 this can name the
+/// first; the host says the real one when it is made.
+pub fn preferred_adapter_vendor() -> Option<u32> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain adapter queries; no device is made (a null out pointer
+    // asks only whether one could be).
+    unsafe {
+        let could = |adapter: &IDXGIAdapter1| {
+            D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>()).is_ok()
+        };
+        if !requested.is_empty() {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let desc = adapter.GetDesc1().ok()?;
+                let name = String::from_utf16_lossy(&desc.Description);
+                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0')) {
+                    return Some(desc.VendorId);
+                }
+            }
+            return None;
+        }
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for index in 0.. {
+            let Ok(adapter) =
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            else {
+                break;
+            };
+            if let Ok(desc) = adapter.GetDesc1()
+                && !software(&desc)
+                && could(&adapter)
+            {
+                return Some(desc.VendorId);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn an_explicit_adapter_matches_an_index_or_name() {

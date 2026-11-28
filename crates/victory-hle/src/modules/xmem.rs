@@ -344,6 +344,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let block = unsafe { alloc(layout) };
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
+        heap_refused(size);
         return block.cast();
     }
     // SAFETY: the block holds the alignment (at least the header) and then
@@ -1815,6 +1816,128 @@ fn commit_refused(len: usize, what: &str, error: std::io::Error) {
     }
 }
 
+/// The system's commit, in bytes: (in use, limit). `None` if Windows does
+/// not say.
+fn system_commit() -> Option<PERFORMANCE_INFORMATION> {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then_some(info)
+}
+
+/// Commit free on the system, in bytes.
+fn free_commit(info: &PERFORMANCE_INFORMATION) -> usize {
+    info.CommitLimit.saturating_sub(info.CommitTotal) * info.PageSize
+}
+
+/// The host heap gave [`XMemAllocDefault`] nothing for `size` bytes: why, in
+/// `crashes.log`, since the title faults soon after on the null it gets
+/// (run record of 2026-11-27: a write at null + 0x10, 0.4 s later, and the
+/// log one file away the only place that said why). The first time and at
+/// every power of two after.
+fn heap_refused(size: usize) {
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        victory_loader::log_crash(&heap_refused_message(size, n, system_commit().as_ref()));
+    }
+}
+
+/// What [`heap_refused`] writes: the request, the system's commit, and what
+/// to do. Memory a heap would grow by is commit: with less free than the
+/// request and a margin, the limit is the reason.
+fn heap_refused_message(size: usize, n: u64, info: Option<&PERFORMANCE_INFORMATION>) -> String {
+    use std::fmt::Write;
+    const MARGIN: usize = 256 * MIB;
+    let mut message = format!(
+        "VIctory: the host heap gave no memory for {size} bytes (XMemAllocDefault, refusal {n}); the title gets a null.\n"
+    );
+    let at_limit = info.map(|info| free_commit(info) < size.saturating_add(MARGIN));
+    if let Some(info) = info {
+        let _ = writeln!(
+            message,
+            "System commit: {} MiB of {} MiB in use, {} MiB free.",
+            info.CommitTotal * info.PageSize / MIB,
+            info.CommitLimit * info.PageSize / MIB,
+            free_commit(info) / MIB,
+        );
+    }
+    message.push_str(match at_limit {
+        Some(true) => {
+            "The Windows commit limit is reached. Close other applications or increase the Windows paging file size, \
+             or run with `--console series-s` (the title is told it has less memory), then retry.\n"
+        }
+        Some(false) => "The system's commit is not at its limit: the host heap itself refused.\n",
+        None => "Windows did not say how much commit is free.\n",
+    });
+    message
+}
+
+/// The layer's own heap (Rust's) refused `size` bytes, refusal `n`: why, in
+/// `crashes.log`. If the code that asked cannot do without, Rust aborts next
+/// with one line on stderr and nothing else (the run of 2026-11-27: 6 MB,
+/// 13 compiler workers holding commit, `ptxas` out of memory five times
+/// before). Set by the front end with [`crate::on_allocation_refused`].
+pub fn allocation_refused(size: usize, n: u64) {
+    victory_loader::log_crash(&allocation_refused_message(size, n, system_commit().as_ref()));
+}
+
+fn allocation_refused_message(size: usize, n: u64, info: Option<&PERFORMANCE_INFORMATION>) -> String {
+    use std::fmt::Write;
+    const MARGIN: usize = 256 * MIB;
+    let mut message = format!(
+        "VIctory: the layer's own heap gave no memory for {size} bytes (refusal {n}). Unless the code that asked          can do without, the process ends now, with `memory allocation of {size} bytes failed` on stderr.
+"
+    );
+    if let Some(info) = info {
+        let _ = writeln!(
+            message,
+            "System commit: {} MiB of {} MiB in use, {} MiB free.",
+            info.CommitTotal * info.PageSize / MIB,
+            info.CommitLimit * info.PageSize / MIB,
+            free_commit(info) / MIB,
+        );
+    }
+    message.push_str(match info.map(|info| free_commit(info) < size.saturating_add(MARGIN)) {
+        Some(true) => {
+            "The Windows commit limit is reached. Pipelines compiled during the run hold much of it: run              `victory warm` before, or fewer workers (`VICTORY_PIPELINE_WORKERS=4`); or close other applications,              increase the Windows paging file size, or run with `--console series-s`.
+"
+        }
+        Some(false) => "The system's commit is not at its limit: the heap itself refused.
+",
+        None => "Windows did not say how much commit is free.
+",
+    });
+    message
+}
+
+/// Before the title starts: whether this host has the commit the console
+/// promises the title, `title` bytes of memory. The console never refuses the
+/// title what it promised; the host can, and the title faults on the null it
+/// gets with nothing on screen to say why. A warning, not a refusal: the title
+/// may never use all of it, and the layer's own memory is not counted.
+pub fn budget_warning(title: usize) -> Option<String> {
+    budget_warning_for(title, system_commit().as_ref())
+}
+
+fn budget_warning_for(title: usize, info: Option<&PERFORMANCE_INFORMATION>) -> Option<String> {
+    let info = info?;
+    let free = free_commit(info);
+    (free < title).then(|| {
+        format!(
+            "the host has {} MiB of commit free ({} MiB of {} MiB in use) and the console promises the title {} MiB: \
+             it may be refused memory and crash. Close other applications, increase the Windows paging file size, \
+             or run with `--console series-s` (7,776 MiB)",
+            free / MIB,
+            info.CommitTotal * info.PageSize / MIB,
+            info.CommitLimit * info.PageSize / MIB,
+            title / MIB,
+        )
+    })
+}
+
 fn commit_limit_message(
     len: usize,
     what: &str,
@@ -2113,6 +2236,105 @@ mod tests {
         assert_eq!(size_of::<WorkingSet>(), 0x50);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    }
+
+    #[test]
+    fn a_refusal_of_the_host_heap_says_whether_the_commit_limit_is_why() {
+        let page = 4096;
+        let at = |used_mib: usize, limit_mib: usize| PERFORMANCE_INFORMATION {
+            CommitTotal: used_mib * MIB / page,
+            CommitLimit: limit_mib * MIB / page,
+            PageSize: page,
+            ..Default::default()
+        };
+        // The run of 2026-11-27: 30 MB asked for at the limit.
+        let full = heap_refused_message(30 * MIB, 1, Some(&at(77_000, 77_010)));
+        assert!(full.contains("no memory for 31457280 bytes"), "{full}");
+        assert!(full.contains("77000 MiB of 77010 MiB in use, 10 MiB free"), "{full}");
+        assert!(full.contains("commit limit is reached") && full.contains("--console series-s"), "{full}");
+        // Gigabytes free: the heap itself.
+        let room = heap_refused_message(30 * MIB, 2, Some(&at(60_000, 77_000)));
+        assert!(room.contains("refusal 2") && room.contains("not at its limit"), "{room}");
+        assert!(!room.contains("commit limit is reached"), "{room}");
+        let unknown = heap_refused_message(MIB, 4, None);
+        assert!(unknown.contains("did not say") && !unknown.contains("System commit"), "{unknown}");
+    }
+
+    #[test]
+    fn a_refusal_of_our_own_heap_says_whether_the_commit_limit_is_why() {
+        let page = 4096;
+        let at = |used_mib: usize, limit_mib: usize| PERFORMANCE_INFORMATION {
+            CommitTotal: used_mib * MIB / page,
+            CommitLimit: limit_mib * MIB / page,
+            PageSize: page,
+            ..Default::default()
+        };
+        // The run of 2026-11-27: 6,055,902 bytes asked for at the limit.
+        let full = allocation_refused_message(6_055_902, 1, Some(&at(77_000, 77_003)));
+        assert!(full.contains("no memory for 6055902 bytes (refusal 1)"), "{full}");
+        assert!(full.contains("memory allocation of 6055902 bytes failed"), "{full}");
+        assert!(full.contains("3 MiB free") && full.contains("VICTORY_PIPELINE_WORKERS=4"), "{full}");
+        let room = allocation_refused_message(6_055_902, 2, Some(&at(60_000, 77_000)));
+        assert!(room.contains("not at its limit") && !room.contains("limit is reached"), "{room}");
+        let unknown = allocation_refused_message(64, 4, None);
+        assert!(unknown.contains("did not say") && !unknown.contains("System commit"), "{unknown}");
+    }
+
+    /// In a child process of the next test: Rust's heap refuses 64 TiB and
+    /// the process aborts, with the crash log where `VICTORY_ALLOC_LOG` says.
+    #[test]
+    fn alloc_abort_child() {
+        let Some(log) = std::env::var_os("VICTORY_ALLOC_LOG") else {
+            return;
+        };
+        victory_loader::log_crashes_to(log.into());
+        crate::on_allocation_refused(allocation_refused);
+        let refused: Vec<u8> = Vec::with_capacity(1 << 46);
+        std::hint::black_box(&refused);
+    }
+
+    /// The abort of 2026-11-27 left one line on stderr: a refusal that ends
+    /// the process now leaves its cause in `crashes.log` first.
+    #[test]
+    fn an_allocation_abort_is_in_the_crash_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("crashes.log");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::xmem::tests::alloc_abort_child", "--nocapture"])
+            .env("VICTORY_ALLOC_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the refusal ends the process");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("memory allocation of 70368744177664 bytes failed"), "stderr: {stderr}");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(text.contains("the layer's own heap gave no memory for 70368744177664 bytes (refusal 1)"), "crash log: {text:?}");
+        assert!(text.contains("System commit:"), "crash log: {text:?}");
+    }
+
+    #[test]
+    fn a_host_short_of_the_titles_memory_is_told_before_the_start() {
+        let page = 4096;
+        let at = |used_mib: usize, limit_mib: usize| PERFORMANCE_INFORMATION {
+            CommitTotal: used_mib * MIB / page,
+            CommitLimit: limit_mib * MIB / page,
+            PageSize: page,
+            ..Default::default()
+        };
+        let x = {
+            let (gpu, standard) = victory_gpu::console::Console::SeriesX.title_memory();
+            gpu + standard
+        };
+        let s = victory_gpu::console::Console::SeriesS.title_memory().1;
+        // About 10 GB free, as on 2026-11-27: Series X's 13.5 GiB is short,
+        // Series S's 7,776 MiB is not.
+        let host = at(67_300, 77_000);
+        let warned = budget_warning_for(x, Some(&host)).expect("short");
+        assert!(warned.contains("9700 MiB of commit free") && warned.contains("13824 MiB"), "{warned}");
+        assert!(budget_warning_for(s, Some(&host)).is_none());
+        assert!(budget_warning_for(x, None).is_none(), "nothing known, nothing said");
+        // And the query itself answers on this host.
+        assert!(system_commit().is_some_and(|i| i.CommitLimit > 0 && i.PageSize > 0));
     }
 
     #[test]

@@ -359,7 +359,14 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// A program with console lanes in a group of several host waves and more than one
+    /// dimension that is not `halves`, on a host of 32-lane waves: the LDS dword of
+    /// `wave_base`'s counter ([`ticket_on`]).
+    ticket: Option<u32>,
     wave_base: Option<V>,
+    /// With `ticket`: this thread's place among the lanes of its host wave (made with the
+    /// base).
+    wave_rank: Option<V>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
     /// cannot leave at entry; this says which threads the console launched, and memory,
@@ -431,6 +438,9 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// What a console wave64 compute program stops with on a host of 32-lane waves when no form of
+/// it runs in waves of 32 (`super::emit`).
+pub(super) const NO_WAVES_OF_32: Why = "a wave of 64 lanes on a host of 32-lane waves";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -1511,6 +1521,31 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_PORT_CBV_SLOT=1` on a host without raw twins: whether a constant
+/// buffer's source is read as raw bytes through its slot, given for each of
+/// its leaves whether the host makes that slot afresh as a raw view (a table
+/// the program declares a constant buffer in). All of them: yes. None: no,
+/// they are the title's own slots and hold constant buffer views. Some and
+/// not others: refused, because one read cannot be of both kinds, and a
+/// constant buffer read of a raw view is undefined on the host: it removed
+/// the software adapter's device when tried. The program then has no
+/// translation under the switch, which `victory translate` lists, instead of
+/// a wrong one.
+pub(super) fn slots_made_afresh(leaves: impl Iterator<Item = bool>) -> Result<bool, Why> {
+    let (mut some, mut all) = (false, true);
+    for afresh in leaves {
+        some |= afresh;
+        all &= afresh;
+    }
+    match (some, all) {
+        (true, true) => Ok(true),
+        (false, _) => Ok(false),
+        (true, false) => {
+            Err("a constant buffer chosen between a table made afresh and another slot (VICTORY_PORT_CBV_SLOT)")
+        }
+    }
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -1578,6 +1613,44 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     MASK_OPS_ON_NUMBERS.set(before);
     result
 }
+
+/// Whether a program with console lanes in a thread group of `threads`, several host waves,
+/// takes its console threads from a counter of the group (`Lower::ticket`), as a console
+/// wave64 program in host waves of 32 does (`Lower::halves`), in place of its waves' first
+/// flat thread ids rounded down to the wave size. A host need not give a host wave a
+/// wave-aligned run of flat ids: an NVIDIA card fills a two-dimensional group from 16 x 2
+/// tiles, so both waves of a 32 x 2 group round down to the same base, half the console's
+/// threads run twice and the other half never. Measured on an RTX 5070 Ti
+/// (`the_console_threads_of_a_two_dimensional_group_are_each_given_once`): the rounding gives
+/// 32 of 64 threads in a 32 x 2 group, 64 of 128 in 64 x 2 and in 32 x 4; all of them in
+/// 8 x 8, 16 x 4, 4 x 16 and 16 x 16, and in every group of one dimension tried (48 to 256).
+/// So only groups of more than one dimension: a group of one keeps the rounding, and its
+/// translation.
+/// From trustno1-coder/VIctory-NVIDIA 854f57f (regiumlepidi; a port of Vice-Tay c125c0c,
+/// fxceless issue #1243), which takes every group.
+///
+/// Only on a host of 32-lane waves, so a host of 64-lane waves is given what it was given.
+/// `VICTORY_THREAD_TICKET=0`: the rounding everywhere, as before (part of the shader cache
+/// key).
+fn ticket_on(threads: [u32; 3]) -> bool {
+    if threads[1] * threads[2] <= 1 {
+        return false;
+    }
+    #[cfg(all(test, windows))]
+    if TEST_TICKET_OFF.get() {
+        return false;
+    }
+    host_max_wave() == 32 && std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// A test's `VICTORY_THREAD_TICKET=0` for its own thread.
+    pub(super) static TEST_TICKET_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// D3D12's limit on a compute program's group shared memory, in dwords (32 KiB).
+const HOST_LDS_DWORDS: u32 = 8192;
 
 pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE
@@ -1820,6 +1893,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // console lanes in a group of several host waves otherwise: that dword ([`ticket_on`])
+        let mut ticket: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1946,6 +2021,10 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if console_lanes && group > wave && s.lds_dwords < HOST_LDS_DWORDS && ticket_on(cs.threads) {
+                // (not where the program's own shared memory leaves the host no dword for it)
+                ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -2115,8 +2194,10 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            ticket,
             partial_active: None,
             wave_base: None,
+            wave_rank: None,
             flat: None,
             no_barrier,
             fence_only,
@@ -4643,8 +4724,16 @@ impl<'a> Lower<'a> {
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
+    ///
+    /// With `ticket` (a group of several host waves, [`ticket_on`]) a wave is placed by the
+    /// lanes it has: a full wave takes the next full block of console threads, and a wave
+    /// short of lanes (the last of a group that is no multiple of the wave) takes its lanes'
+    /// count after the group's full blocks, the two counts kept in the halves of the dword.
+    /// A lane's place in its wave is its rank among the wave's lanes (`wave_rank`).
+    // shortcut: a group that is a multiple of the wave is taken to come in full waves; a host
+    // that split one into waves short of lanes would be given threads past the group there.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -4655,6 +4744,34 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);
         self.group_sync(e);
+        if self.halves.is_none() {
+            let w = self.s.wave_size.expect("set with console lanes");
+            let group: u32 = self.s.threads.expect("compute").iter().product();
+            let one = self.s.m.i32(1);
+            let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+            let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+            let rank = self.s.op(e, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, sum, unsigned]);
+            let kw = self.s.m.i32(w);
+            let full = self.s.m.cmp(e, pred::EQ, count, kw);
+            let first = self.s.m.cmp(e, pred::EQ, rank, zero);
+            let sixteen = self.s.m.i32(16);
+            let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
+            let take = self.s.m.select(e, full, kw, high);
+            let add = self.s.m.select(e, first, take, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            let low_mask = self.s.m.i32(0xffff);
+            let low = self.s.m.bin(e, Bin::And, found, low_mask);
+            let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
+            let blocks = self.s.m.i32(group / w * w);
+            let tail = self.s.m.bin(e, Bin::Add, blocks, past);
+            let base = self.s.m.select(e, full, low, tail);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            self.wave_rank = Some(rank);
+            return Some(base);
+        }
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
@@ -4668,9 +4785,16 @@ impl<'a> Lower<'a> {
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
-    /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// (host waves of 32; with `ticket` plus the lane's rank in its wave), else the wave's
+    /// first thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        if self.halves.is_none()
+            && let Some(base) = self.wave_base()
+        {
+            let rank = self.wave_rank.expect("made with the base");
+            return self.s.m.bin(e, Bin::Add, base, rank);
+        }
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
@@ -5129,7 +5253,7 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
+        if self.halves.is_some() || self.ticket.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
@@ -7391,7 +7515,9 @@ impl<'a> Lower<'a> {
     /// - a table's (or one picked from the view heap): through the raw twin
     ///   of its slot ([`super::shader::raw_views`]), which the host makes a
     ///   raw view of the same bytes; a twin's reads end where the view does,
-    ///   as a constant buffer's do;
+    ///   as a constant buffer's do. On a host without twins it stays a
+    ///   constant buffer, but a table's own with
+    ///   [`super::shader::constants_raw_in_slot`]: through its slot itself;
     /// - a root one: as the root SRV `t<slot>` in [`super::shader::ROOT_CBV_SPACE`],
     ///   which the host binds at the title's address like any root SRV.
     ///
@@ -7415,7 +7541,42 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         if super::shader::raw_views() == 0 {
-            return Ok(None);
+            // A host without raw twins: `None`, but with
+            // `VICTORY_PORT_CBV_SLOT=1` ([`super::shader::constants_raw_in_slot`];
+            // off by default, not measured) for a table's constant buffer,
+            // which is then read as raw bytes through its slot itself.
+            if !super::shader::constants_raw_in_slot() {
+                return Ok(None);
+            }
+            // Only where the host fills the slot: it makes a table afresh
+            // for each draw when the program declares a constant buffer in
+            // it (victory-gpu's `TablePlan`, by root parameter), and with
+            // the switch a constant buffer's slot there a raw view of its
+            // bytes. So every leaf must be loaded from such a table. A slot
+            // picked from the view heap (`ResourceHeap`), or one of a table
+            // without a constant buffer, is the title's own and keeps its
+            // constant buffer view. A source chosen between the two kinds
+            // has no one way to be read and is refused ([`slots_made_afresh`]).
+            let x = self.x;
+            let scalar = &self.scalar;
+            let made_afresh = slots_made_afresh(src.leaves().iter().map(|leaf| match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                    .get(load)
+                    .and_then(|a| x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::Table
+                            && x.native.used.iter().any(|u| {
+                                u.root == RootType::Table && u.slot == p.slot && u.kind == ResourceType::Cbv
+                            })
+                    }),
+                _ => false,
+            }))?;
+            if !made_afresh {
+                return Ok(None);
+            }
+            // (Without twins `raw_twin` leaves the index in place: a raw
+            // buffer's handle of the table's own slot.)
+            return Ok(Some(self.handle(site, src, false, (11, 0))?));
         }
         let x = self.x;
         let scalar = &self.scalar;

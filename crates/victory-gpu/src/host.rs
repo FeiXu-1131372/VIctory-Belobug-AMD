@@ -5717,6 +5717,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Under that lock, and only there, the journal's one asking is stood
+        // and ended (`crate::watch::in_submission`).
+        let _asking = crate::watch::in_submission();
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -9366,6 +9369,7 @@ impl Meter {
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
+            crate::list::unlike_line();
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);

@@ -1298,6 +1298,104 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// A scripted key: held from the first time to the second, and its virtual
+/// key code.
+#[cfg(any(test, feature = "diagnostics"))]
+type ScriptedKey = (Duration, Duration, u8);
+
+/// `<seconds>:<key>` or `<from>-<to>:<key>` entries, separated by commas or
+/// line breaks; `#` starts a comment. Entries that do not parse are skipped.
+#[cfg(any(test, feature = "diagnostics"))]
+fn parse_keys(list: &str) -> Vec<ScriptedKey> {
+    let entries = list
+        .lines()
+        .map(|line| line.split_once('#').map_or(line, |(kept, _)| kept))
+        .flat_map(|line| line.split(','));
+    entries
+        .filter_map(|entry| {
+            let (at, key) = entry.split_once(':')?;
+            let vk = match key.trim() {
+                "Enter" => 0x0D,
+                "Esc" => 0x1B,
+                "Tab" => 0x09,
+                "Back" => 0x08,
+                "Up" => 0x26,
+                "Down" => 0x28,
+                "Left" => 0x25,
+                "Right" => 0x27,
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+                _ => return None,
+            };
+            let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+            let (from, to) = match at.split_once('-') {
+                Some((from, to)) => (time(from)?, time(to)?),
+                None => (time(at)?, time(at)? + Duration::from_millis(200)),
+            };
+            Some((from, to, vk))
+        })
+        .collect()
+}
+
+/// The keys of `keys` held `at` that long after their start.
+#[cfg(any(test, feature = "diagnostics"))]
+fn held(keys: &[ScriptedKey], at: Duration) -> Vec<u8> {
+    keys.iter()
+        .filter(|&&(from, to, _)| (from..to).contains(&at))
+        .map(|&(_, _, vk)| vk)
+        .collect()
+}
+
+/// The keys of `VICTORY_KEYS_FILE`, read again whenever the file changes
+/// (its modification time or length); a file that is gone holds no keys.
+#[cfg(any(test, feature = "diagnostics"))]
+struct KeysFile {
+    path: std::path::PathBuf,
+    /// When the file is looked at next.
+    next_look: Instant,
+    /// The modification time and length of what was read last.
+    seen: Option<(std::time::SystemTime, u64)>,
+    /// When the list read last was seen: its times count from here.
+    since: Instant,
+    keys: Vec<ScriptedKey>,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl KeysFile {
+    /// Ten looks a second: a key list's times are in tenths of seconds or
+    /// more, and a look is a file system query on the title's input thread.
+    const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+    fn new(path: std::path::PathBuf, now: Instant) -> Self {
+        KeysFile { path, next_look: now, seen: None, since: now, keys: Vec::new() }
+    }
+
+    /// The keys held at `now`.
+    fn down(&mut self, now: Instant) -> Vec<u8> {
+        if now >= self.next_look {
+            self.next_look = now + Self::LOOK_EVERY;
+            self.look(now);
+        }
+        held(&self.keys, now.saturating_duration_since(self.since))
+    }
+
+    fn look(&mut self, now: Instant) {
+        let stamp = std::fs::metadata(&self.path)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+        if stamp == self.seen {
+            return;
+        }
+        self.seen = stamp;
+        let text = match stamp {
+            Some(_) => std::fs::read_to_string(&self.path).unwrap_or_default(),
+            None => String::new(),
+        };
+        self.keys = parse_keys(&text);
+        self.since = now;
+        tracing::info!(keys = self.keys.len(), path = %self.path.display(), "keys file read; its times count from now");
+    }
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1418,16 +1516,21 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            // The scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`) also
+            // work the first pad, by the stand-in pad's table: with a real
+            // pad connected the stand-in is not there, and a title that
+            // listens to the pad (the title's start screen) saw nothing.
+            // Buttons and sticks both (W/A/S/D walk, I/J/K/L turn the
+            // camera, Z/C the triggers), so a scene can move the player and
+            // aim the camera; an axis takes whichever is pushed further.
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
+                let keys: Vec<KeyState> = scripted()
+                    .into_iter()
+                    .map(|vk| KeyState { virtual_key: vk, ..Default::default() })
+                    .collect();
+                if !keys.is_empty() {
+                    pad = super::merged(pad, super::fallback_for(&keys, false));
                 }
             }
             Some(pad)
@@ -1592,41 +1695,31 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    ///
+    /// `VICTORY_KEYS_FILE=<path>` (diagnostics builds; unset: off) adds the
+    /// keys of a file in the same form, which may also put entries on lines
+    /// of their own and `#` comments. The file is looked at ten times a
+    /// second; whenever it changes, its list replaces the one before and its
+    /// times count from the moment the change was seen. A script that watches
+    /// the run (`scripts\metrics\scenario.ps1`) writes the next keys when what
+    /// it waits for has happened, so a slow start does not throw them off as
+    /// it does fixed seconds. Each change read is logged (`keys file read`).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
-                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
-                let (from, to) = match at.split_once('-') {
-                    Some((from, to)) => (time(from)?, time(to)?),
-                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
-                };
-                Some((from, to, vk))
-            });
-            (Instant::now(), keys.collect())
+        static SCRIPT: LazyLock<(Instant, Vec<ScriptedKey>)> = LazyLock::new(|| {
+            (Instant::now(), parse_keys(&std::env::var("VICTORY_KEYS").unwrap_or_default()))
+        });
+        static FILE: LazyLock<Option<Mutex<KeysFile>>> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_KEYS_FILE").map(|path| Mutex::new(KeysFile::new(path.into(), Instant::now())))
         });
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        let mut down = held(keys, start.elapsed());
+        if let Some(file) = &*FILE {
+            down.extend(file.lock().unwrap_or_else(PoisonError::into_inner).down(Instant::now()));
+        }
+        down.sort_unstable();
+        down.dedup();
+        down
     }
 
     /// The foreground window if it belongs to our process.
@@ -2241,5 +2334,47 @@ mod tests {
         host.lock().unwrap().pads[0] = None;
         hub.poll();
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+    }
+
+    #[test]
+    fn scripted_keys_take_commas_lines_and_comments_and_skip_what_does_not_parse() {
+        let ms = Duration::from_millis;
+        let keys = parse_keys("1:Enter, 2.5-4:x\n# a comment line\n6:Down # held 0.2 s\n7:Nope,bad,8:9");
+        assert_eq!(
+            keys,
+            [(ms(1000), ms(1200), 0x0D), (ms(2500), ms(4000), b'X'), (ms(6000), ms(6200), 0x28), (ms(8000), ms(8200), b'9')]
+        );
+        assert_eq!(held(&keys, ms(1100)), [0x0D]);
+        assert_eq!(held(&keys, ms(1200)), Vec::<u8>::new());
+        assert_eq!(held(&keys, ms(3000)), [b'X']);
+        assert!(parse_keys("").is_empty());
+    }
+
+    #[test]
+    fn a_keys_file_counts_its_times_from_when_its_change_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        let start = Instant::now();
+        let at = |s: f64| start + Duration::from_secs_f64(s);
+        let mut file = KeysFile::new(path.clone(), start);
+        // No file yet: nothing held.
+        assert!(file.down(at(0.0)).is_empty());
+
+        std::fs::write(&path, "0:Enter\n1-2:Esc").unwrap();
+        // Read at its next look; Enter is held from then for 0.2 s.
+        assert_eq!(file.down(at(10.0)), [0x0D]);
+        assert!(file.down(at(10.25)).is_empty());
+        assert_eq!(file.down(at(11.5)), [0x1B]);
+
+        // Rewritten with another length: the new list replaces the old one and
+        // counts from the look that saw it.
+        std::fs::write(&path, "0.5:Up").unwrap();
+        assert!(file.down(at(20.0)).is_empty());
+        assert_eq!(file.down(at(20.6)), [0x26]);
+
+        // Gone: no keys.
+        std::fs::remove_file(&path).unwrap();
+        assert!(file.down(at(30.0)).is_empty());
+        assert!(file.down(at(30.6)).is_empty());
     }
 }

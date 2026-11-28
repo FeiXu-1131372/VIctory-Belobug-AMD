@@ -350,9 +350,10 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
+/// pipeline, silently. What 0x218's descriptions hold is not known (0x1c8's:
+/// [`precompiled_pipeline`], which ends here for what it does not make): the
+/// calls fail as they always did, with `out` null, and the first ones log
+/// the description's words and what its first word points at, so that the
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
@@ -396,7 +397,74 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
+    #[cfg(windows)]
+    if calls <= PROBED {
+        probe(SLOT, calls, desc);
+    }
     E_NOTIMPL
+}
+
+/// Device method 0x1c8: a pipeline from a precompiled description
+/// (`crate::pipeline::precompiled`, which has what the description holds).
+/// shortcut: only with `VICTORY_PIPELINE_1C8=1`; without it, and for every
+/// description that is not understood, the call fails as it always did
+/// ([`unknown_pipeline`], which also writes the first such calls out).
+extern "system" fn precompiled_pipeline(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(result) = pipeline::create_precompiled(desc, iid, out) {
+        return result;
+    }
+    unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+
+/// The first calls of each of [`unknown_pipeline`]'s methods written out.
+#[cfg(windows)]
+const PROBED: u32 = 8;
+
+/// With `VICTORY_PIPELINE_PROBE=<folder>`: writes call `call` of method
+/// `slot` there, for writing the method: `<slot>-<call>-desc.bin` the first
+/// 0x400 bytes at the description (what is not mapped as zeros), and
+/// `<slot>-<call>-piece<i>.bin` the bytes each of its six (pointer, size)
+/// pairs after the first word names (sixteen of 0x1c8's; sizes to 1 MiB). The first word is a
+/// root signature of ours. Title data: the folder must be outside the
+/// repository.
+#[cfg(windows)]
+pub(crate) fn probe(slot: usize, call: u32, desc: *const u8) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PROBE").map(Into::into)) else {
+        return;
+    };
+    if desc.is_null() || std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut head = vec![0u8; 0x400];
+    let there = crate::host::read_there(desc, &mut head);
+    let name = |what: &str| dir.join(format!("{slot:x}-{call}-{what}.bin"));
+    let mut written = vec![format!("desc {there} of 0x400 bytes")];
+    let _ = std::fs::write(name("desc"), &head[..there]);
+    let word = |i: usize| u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    // Of a 0x1c8 description every pair it has room for (`precompiled::PAIRS`): a
+    // stage was seen past the sixth.
+    let most = if slot == 0x1c8 { 16 } else { 6 };
+    let pairs = ((there / 8).saturating_sub(1) / 2).min(most);
+    if there >= 13 * 8 {
+        for i in 0..pairs {
+            let (at, size) = (word(1 + 2 * i), word(2 + 2 * i));
+            if at == 0 || size == 0 || size > 1 << 20 {
+                continue;
+            }
+            let mut piece = vec![0u8; size as usize];
+            let got = crate::host::read_there(at as *const u8, &mut piece);
+            let _ = std::fs::write(name(&format!("piece{i}")), &piece[..got]);
+            written.push(format!("piece {i}: {got} of {size} bytes at {at:#x}"));
+        }
+    }
+    tracing::info!(slot = format_args!("{slot:#x}"), call, dir = %dir.display(), written = ?written, "pipeline method probed");
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -449,7 +517,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = precompiled_pipeline as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[67] = unknown_pipeline::<0x218> as *const (); // 0x218

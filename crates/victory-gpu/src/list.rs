@@ -883,19 +883,69 @@ extern "system" fn copy_buffer_region(
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
+/// Copies skipped between a stand-in target and texels in the title's own
+/// format ([`unlike`]), since the start, by kind ([`UNLIKE_KINDS`]).
+#[cfg(windows)]
+pub(crate) static UNLIKE_COPIES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What [`UNLIKE_COPIES`] counts: a copy into a stand-in target from a
+/// texture in the title's format, into one from title bytes in a buffer,
+/// out of one into a texture in the title's format, and a resolve either way.
+#[cfg(windows)]
+pub(crate) const UNLIKE_KINDS: [&str; 4] =
+    ["into a stand-in from a texture", "into a stand-in from a buffer", "out of a stand-in", "resolves"];
+#[cfg(windows)]
+const UNLIKE_FROM_BUFFER: usize = 1;
+#[cfg(windows)]
+const UNLIKE_RESOLVE: usize = 3;
+
 /// Whether one of two resources is a target in a stand-in format and the
 /// other is not ([`crate::resource::target_format`]): their texels differ
-/// in size, so the host cannot copy between them (logged once).
+/// in size, so the host cannot copy between them. The caller skips the
+/// copy, so the destination keeps what it held. Counted by kind
+/// ([`UNLIKE_COPIES`]; `kind`: 0 for a copy between textures, or
+/// [`UNLIKE_FROM_BUFFER`], or [`UNLIKE_RESOLVE`]) and logged once per kind:
+/// one line for all of them told a run nothing of how many or which way.
 #[cfg(windows)]
-fn unlike(dst: This, src: This) -> bool {
-    let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
+fn unlike(dst: This, src: This, kind: usize) -> bool {
+    let into = crate::resource::stands_in(dst);
+    let unlike = into != crate::resource::stands_in(src);
     if unlike {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
+        // (Between textures: which side is the stand-in.)
+        let kind = if kind == 0 && !into { 2 } else { kind };
+        UNLIKE_COPIES[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static ONCE: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
+        ONCE[kind].call_once(|| {
+            tracing::warn!(
+                ?dst,
+                ?src,
+                kind = UNLIKE_KINDS[kind],
+                "copy between a stand-in target and title-format texels skipped"
+            )
         });
     }
     unlike
+}
+
+/// For the frame-rate line: the copies [`unlike`] has skipped since the
+/// start, when there are any.
+#[cfg(windows)]
+pub(crate) fn unlike_line() {
+    let n = UNLIKE_COPIES.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if n.iter().any(|&n| n != 0) {
+        tracing::info!(
+            "copies skipped between a stand-in target and title-format texels since the start: {} {}, {} {}, {} {}, {} {}",
+            n[0],
+            UNLIKE_KINDS[0],
+            n[1],
+            UNLIKE_KINDS[1],
+            n[2],
+            UNLIKE_KINDS[2],
+            n[3],
+            UNLIKE_KINDS[3],
+        );
+    }
 }
 
 /// Copies left out because both sides were one host texture
@@ -913,7 +963,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
-            if unlike(dst, src) {
+            if unlike(dst, src, 0) {
                 return;
             }
             // Two title textures over the same memory have one host
@@ -1041,7 +1091,7 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        if unlike(dst.resource, src.resource) {
+        if unlike(dst.resource, src.resource, if src.kind == FOOTPRINT { UNLIKE_FROM_BUFFER } else { 0 }) {
             return;
         }
         let mut from = src;
@@ -1292,7 +1342,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src, UNLIKE_RESOLVE) {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.

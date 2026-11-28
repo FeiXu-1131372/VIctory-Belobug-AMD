@@ -106,6 +106,21 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// `VICTORY_MEMORY_FAULT_PAGES=<n>`: pages taken from the faults in all, in
+/// place of [`FAULTS_ALL`]. On the RTX 5070 Ti the 2,048 were gone about ten
+/// seconds into the world (run bvh2, 2026-11-28), and from then on 70 to 290
+/// pages a frame read zeros or dropped their stores for the rest of the run.
+/// shortcut: a bigger number, not a better rule for which faults are real.
+fn faults_all() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_FAULT_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(FAULTS_ALL)
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -676,13 +691,23 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < FAULTS && self.faulted < faults_all() && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
             }
         }
         self.stats.faults += pages.len() as u64;
+        if self.faulted >= faults_all() {
+            static FULL: std::sync::Once = std::sync::Once::new();
+            FULL.call_once(|| {
+                tracing::warn!(
+                    frame = self.frame,
+                    pages = self.faulted,
+                    "title memory by address: no more pages are taken from the faults in this run (VICTORY_MEMORY_FAULT_PAGES)"
+                );
+            });
+        }
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

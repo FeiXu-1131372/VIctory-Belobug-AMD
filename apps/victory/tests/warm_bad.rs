@@ -11,6 +11,7 @@ fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]
         .env_remove("VICTORY_CONFIG")
         .env_remove("VICTORY_WARM_BAD")
         .env_remove("VICTORY_WAVE_WIDE")
+        .env_remove("VICTORY_WAVE_GUARDS")
         .env("VICTORY_CACHE_DIR", cache)
         .env("VICTORY_DATA_DIR", root.join("data"))
         // Keep fingerprint computation deterministic without probing a host GPU.
@@ -124,4 +125,41 @@ fn warm_bad_fingerprint_override_again_and_help() {
         new_fp_keys,
         [k_fp_bad.as_str(), k_fresh.as_str(), k_other.as_str()]
     );
+}
+
+/// A pipeline that only a run of the title listed (the compiler crashed in the title's
+/// process) is tried once more by `victory warm`, in a process of its own, and comes off
+/// the list when that process makes it or finds no crash: the next `victory warm`, and the
+/// next run, see it as any other.
+#[test]
+fn what_a_run_listed_is_tried_again_and_comes_off_the_list() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let pipelines = cache.join("pipelines");
+    fs::create_dir_all(&pipelines).unwrap();
+    let ids = [0x55u8, 0x66];
+    let [k_run, k_other] = ids.map(|id| format!("{id:02x}").repeat(16));
+    let mut book = Vec::new();
+    for id in ids {
+        book.extend(16u32.to_le_bytes());
+        book.extend([id; 16]);
+    }
+    fs::write(pipelines.join("known-pipelines.bin"), book).unwrap();
+    fs::write(pipelines.join("known-shaders.bin"), b"").unwrap();
+    let fp = parse_fingerprint(&run_warm(root.path(), &cache, &[], &["--limit", "0"]));
+    let bad_file = pipelines.join("warm-bad.txt");
+    fs::write(&bad_file, format!("{k_run} fp={fp} ended the compiler in a run: [compute 0123456789abcdef]\n")).unwrap();
+
+    let out = run_warm(root.path(), &cache, &[], &[]);
+    assert!(
+        out.contains(&format!("2 pipelines known, 0 made before ({fp}), 0 bad and 1 a run listed, tried again here; 2 to make")),
+        "{out}"
+    );
+    assert!(out.contains(&format!("{k_run}: a run listed it; made here")), "{out}");
+    let listed = fs::read_to_string(&bad_file).unwrap();
+    assert!(listed.contains(&format!("# made {k_run} fp={fp}")), "{listed}");
+
+    let again = run_warm(root.path(), &cache, &[], &[]);
+    assert!(again.contains(&format!("2 pipelines known, 2 made before ({fp}), 0 bad; 0 to make")), "{again}");
+    let _ = k_other;
 }

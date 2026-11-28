@@ -1,0 +1,1192 @@
+# What was learned on the RTX 5070 Ti (from 2026-11-27)
+
+One PC: i5-13600K, 64 GB, GeForce RTX 5070 Ti 16 GB (vendor 0x10de, device 0x2c05),
+driver 32.0.16.1656, Windows 11. A second adapter is present (Intel UHD Graphics 770).
+This machine cannot test AMD. `docs/findings.md` is the AMD study; nothing in it is
+assumed here.
+
+**No frame of the title has been measured on this card yet.** One run started and
+crashed 8 s in, before its first frame (`[record-1127]`); what it showed is under
+site 1 and "Faults found". Everything else below is either measured without the
+title, or read from the code and marked so.
+
+Every figure carries a tag: run, commit, switches, scene.
+
+| Tag | Run | Commit | Switches | Scene |
+|---|---|---|---|---|
+| `[probe-1127]` | a stand-alone probe of the drivers (heap sizes, tiers, formats), 2026-11-27 16:04 NZST; source and output in `F:\Dev\victory-data\probes\heap-probe` | none (not built from this tree) | none | none (no title) |
+| `[wave-1127]` | the `wave64_tests` of `victory-shader`, output shown, 2026-11-27 16:05 NZST | 4eb6cfd | `VICTORY_D3D12_ADAPTER=NVIDIA` | none (synthetic programs) |
+| `[base-1127]` | the five commands CI runs, 2026-11-27 15:52 to 16:11 NZST | 4eb6cfd, tree dirty (untracked documents and scripts only) | none | none |
+| `[flake-1127]` | the tests of `victory-gpu` run again and again from the test program `cargo test` built, 2026-11-27 16:22 to 16:45 NZST | 4eb6cfd, tree dirty as above | none (default features) | none |
+| `[exe-1127]` | `victory inspect`, `victory census` and `victory run` without `--execute` (map and bind, nothing started) on the executable, diagnostics build, 2026-11-27 16:47 NZST; raw output in `F:\Dev\victory-data\probes\executable-20261127` | 4eb6cfd, tree dirty as above | none | none (nothing of the title ran) |
+| `[standin-1127]` | the test `copies_between_a_stand_in_target_and_title_texels_are_skipped_and_counted` of `victory-gpu`, output shown, 2026-11-27 17:15 NZST | 4eb6cfd with that test and the counters it reads, uncommitted | `VICTORY_D3D12_ADAPTER=NVIDIA` | none (sixteen made-up texels) |
+| `[cbv-1127]` | the tests `table_constant_buffers_read_as_raw_bytes_through_their_own_slot_without_twins` (`victory-shader`, software adapter), `constant_raw_slot_at_takes_what_a_raw_view_can_show` (`victory-gpu`, the NVIDIA card), `a_tables_constant_buffer_takes_the_path_its_host_has` and `a_constant_buffer_chosen_between_kinds_of_slot_is_refused_in_the_slot_route`, 2026-11-27 | 4eb6cfd with the change, uncommitted | set by the tests themselves; `VICTORY_D3D12_ADAPTER=NVIDIA` for the one on the card | none (a made-up program and bytes) |
+| `[after-1127]` | the five commands CI runs, 2026-11-27 17:52 to 18:11 NZST | 4eb6cfd with the changes of the day, uncommitted (stand-in copy counts, renderer patch 5's paths and its slot route, the metrics scripts, the documents) | none | none |
+| `[flake2-1127]` | the same test program, the `watch` tests beside one other module at a time (12 runs each), then the whole crate with and without the test-only changes, 2026-11-27 18:17 to 21:27 NZST. Another agent's shader scan used every core from 20:19 to 20:28 | 4eb6cfd with the day's changes, uncommitted | `VICTORY_D3D12_ADAPTER=NVIDIA` for the later runs; default features | none |
+| `[flake3-1127]` | the same test program, the whole crate in parallel: 24 runs with the one-submitter mark on and off by turns, 21 with a printout in `Guards::left_alone`, 36 with the third change, 2026-11-27 22:15 to 22:38 NZST, the PC otherwise idle | 4eb6cfd with the day's changes, uncommitted | `VICTORY_D3D12_ADAPTER=NVIDIA`; default features | none |
+| `[record-1127]` | the first run of the title, record `20261127-224436-4eb6cfd-c8acd3`, label `record`, launched by the user, 2026-11-27 22:42:45 NZST; crashed at 8 s, no frame line. Log `F:\Dev\victory-data\logs\20261127-224245-record.log` | 4eb6cfd with the day's changes, uncommitted, diagnostics build of 21:28 | Series X profile; `VICTORY_D3D12_ADAPTER=NVIDIA`; the rest as the run's log lists | start of the title, before a frame |
+| `[world-1127]` | two runs of the title launched by the user, records `20261127-231545-4eb6cfd-051913` (label `world`, 23:12 to 23:15 NZST) and `20261127-232207-4eb6cfd-e385bd` (label `record`, 23:19 to 23:22); logs `F:\Dev\victory-data\logs\20261127-231236-world.log` and `...-231904-record.log`; read after the runs, nothing run by the writer | 4eb6cfd with the day's changes, uncommitted, diagnostics build of 22:57 | Series S profile; `VICTORY_D3D12_ADAPTER=NVIDIA`; no pipeline book or warm before them | the start screens, then the world |
+| `[warm-1128]` | a run of the title after `victory warm`, launched for the lead, label `warm60`, log `F:\Dev\victory-data\logs\20261128-072237-warm60.log`, 07:22 to 07:29 NZST; read after the run | 4eb6cfd with the day's changes, uncommitted, diagnostics build of 2026-11-27 23:54 | Series S; `VICTORY_D3D12_ADAPTER=NVIDIA VICTORY_PIPELINE_WORKERS=4 VICTORY_PIPELINE_WAIT_MS=100 VICTORY_SCREEN_WAIT_MS=1000`; no renderer patches | start screens, then the world |
+| `[patches-1128]` | the same with renderer patches 1, 2, 5, 6, 7 (`VICTORY_PORT_CONSTANTS`, `_DESCRIPTORS`, `_CBV`, `_GUARD`, `_JOURNAL`), label `patches`, log `...\20261128-073709-patches.log`, 07:37 to 07:40 NZST, closed by the user | as above | as above plus the five | the world, 1.5 minutes |
+| `[profile-1128]` | the same as `[warm-1128]` with `VICTORY_PROFILE=150,270,10,...`, label `profile-base`, log `...\20261128-081233-profile-base.log`, profile `F:\Dev\victory-data\probes\profile-base.txt` (1,690 rounds of the 28 busiest threads), symbolised against `target\diag\victory.pdb` with llvm-symbolizer | as above | as `[warm-1128]` | the world, a heavier place (6,000 to 8,000 draws a frame) |
+| `[unlocked-1128]` | the same plus `VICTORY_EXACT_UNLOCKED=1`, label `unlocked`, log `...\20261128-083124-unlocked.log`, profile `...\probes\profile-unlocked.txt` | 4eb6cfd with the day's changes and the `shadow::exact` change, uncommitted, diagnostics build of 08:25 (the first run of that build) | as `[profile-1128]` plus `VICTORY_EXACT_UNLOCKED=1` | the world, about 3,500 draws a frame |
+| `[1c8-1128]` | no run of the title: the eight probed calls of `[probe-1128]` (`F:\Dev\victory-data\probes\1c8`) read by a scratch tool outside the repo through `pipeline::precompiled` and the translator, 2026-11-28 morning NZST, by a subagent in its own worktree; merged into this checkout at about 09:37 | 4eb6cfd with the day's changes and `pipeline/precompiled`, uncommitted | `VICTORY_PIPELINE_1C8=1` in the tool's process | none (no title ran) |
+| `[shaders-1128]` | no run of the title: `victory translate --list --validate --pipelines`, `victory warm --these` and the tests, by a subagent in its own worktree with its own target folder, 2026-11-28 07:45 to 10:10 NZST; scan lists in `F:\Dev\victory-data\probes\shaders`; merged at about 10:15 | 4eb6cfd with the day's changes, uncommitted | `VICTORY_D3D12_ADAPTER=NVIDIA`, `VICTORY_WAVE_WHY=1`, `VICTORY_WAVE_WIDE` unset and `=2` | none (no title ran) |
+| `[after2-1127]` | the five commands of the baseline and `cargo xtask policy`, 2026-11-27 21:28 to 21:50 NZST | 4eb6cfd with the day's changes, uncommitted | `VICTORY_D3D12_ADAPTER=NVIDIA` | none |
+| `[code]` | not a run: a constant in the source, or arithmetic on constants | 4eb6cfd | defaults | none |
+| `[elsewhere]` | measured on another machine, quoted from the source's comments or the README | as named | as named | as named |
+| `[reuse-1128]` | `run.ps1` label `reuse`, log `...\20261128-121536-reuse.log`, profile `...\probes\profile-reuse.txt` (150 to 270 s) | 4eb6cfd with every change of the day, uncommitted, diagnostics build of 10:14 (the first run of that build), shaders retranslated and pipelines warmed | `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_PIPELINE_WAIT_MS=100`, `VICTORY_SCREEN_WAIT_MS=1000`, `VICTORY_EXACT_UNLOCKED=1`, `VICTORY_EXACT_REUSE=1` | the world, a sunlit indoor room |
+
+## Where a frame goes
+
+Not measured. There is no run on this card in `F:\Dev\victory-data\metrics\runs.jsonl`.
+
+The first warm run answers one question before any other: is the frame walled by the
+thread that prepares submissions, as on AMD, or by the card? The store's
+`breakdown.preparing_ms_p50` and `breakdown.card_ms_p50` are that pair
+(`docs/metrics.md`).
+
+Reference points, none from this machine:
+
+- RX 7900 XTX, city street, Series S profile, renderer patches 1, 2, 5, 6 and 7:
+  44.9 ms a frame `[elsewhere]` (run merge-5, README).
+- RTX 3090, prison, Series S profile, `a-publier@cd8dfc0`: 545 and 532 ms a frame
+  `[elsewhere]` (issue #333, reported, not reproduced).
+
+## What this card takes (measured without the title)
+
+| Question | RTX 5070 Ti | Intel UHD 770 | Tag |
+|---|---|---|---|
+| Largest shader-visible view heap | 1,000,000 views (1,000,001 refused, 0x80070057) | 1,000,000 | `[probe-1127]` |
+| Heap of 2^21 views (the uncapped size) | refused | refused | `[probe-1127]` |
+| Heap of 2^22 views (what raw twins need) | refused | refused | `[probe-1127]` |
+| Time to make a heap of 1,000,000 views | 21.0 ms | 455.5 ms | `[probe-1127]` |
+| View descriptor size | 32 bytes | 64 bytes | `[probe-1127]` |
+| Resource binding tier | 3 | 3 | `[probe-1127]` |
+| Wave lanes, least and most | 32 and 32 | 16 and 16 | `[probe-1127]` |
+| B5G5R5A1 as render target / typed unordered access | yes / no | yes / no | `[probe-1127]` |
+| B4G4R4A4 as render target / typed unordered access | no / no | yes / no | `[probe-1127]` |
+| R9G9B9E5 as render target / typed unordered access | no / no | no / no | `[probe-1127]` |
+| A program made for a 64-lane host (`WaveSize(64)`) | refused ("The parameter is incorrect"): the 3 tests that lower for 64 lanes on purpose, so not a fault of the translation | not tried | `[wave-1127]` |
+| Console wave64 programs lowered for this card's 32 lanes | the console's results in every test that ran (21 tests pass, the 3 above not run) | not tried | `[wave-1127]` |
+| `v_add_f16` 0x3c03 + 0x4000 by the host's `f32tof16` | 0x4201 (toward zero) | not tried | `[wave-1127]` |
+| The same with `VICTORY_F16_NEAREST=1` | 0x4202 (nearest, the console's) | not tried | `[wave-1127]` |
+
+What follows from the first three rows, by the code alone `[code]`:
+
+- `probe_view_limit` (`crates/victory-gpu/src/descriptor/host.rs`) ends at
+  `PORTABLE_VIEWS`: the heap holds 1,000,000 views and the null slot is 999,999.
+- Raw twins are off, whatever `VICTORY_RAW_VIEWS` says: they need 2^22 views.
+- The dynamic slots are 2^18 = 262,144 and `VICTORY_DYNAMIC_SLOTS` has no effect
+  (`dynamic_slots` returns early under `PORTABLE_VIEWS`).
+- A title heap larger than 737,855 slots keeps 737,855 of them (999,999 - 262,144).
+- The translator's settings differ from an AMD host's (waves of 32, limit 999,999, no
+  twins), and they are part of the shader cache's key: nothing translated on AMD is
+  reused here.
+
+## The seven known sites: mechanism known, measurement not
+
+In the order of what a fault costs: a stall first, then a wrong picture, then time.
+
+### 1. The view heap capped at 1,000,000 (stall; the brief's site 2)
+
+`crates/victory-gpu/src/descriptor/host.rs` (`PORTABLE_VIEWS`, `probe_view_limit`,
+`DYNAMIC`, `dynamic_slots`, `HostHeap::new`, `HostHeap::mirror`);
+`crates/victory-shader/src/emit/shader.rs` (`VIEW_LIMIT`, `heap_handle_at`).
+
+Mechanism `[code]`. The host heap is laid out as the title's slots, then the dynamic
+slots, then null up to the null slot. Translated shaders clamp a view index to the
+null slot with an unsigned minimum. On this card that gives three ranges of title
+slot index:
+
+| Title slot index | What a shader reads | What the host does |
+|---|---|---|
+| 0 to 737,854 | the title's view | mirrors it |
+| 737,855 to 999,998 | **a dynamic slot: some draw's fresh table, not the title's view and not null** | `mirror` returns nothing and warns once per new highest index |
+| 999,999 and up | the null slot | the same |
+
+The middle range is the one to watch. The clamp protects only against indices past
+the heap. An index a shader computes that lands in the middle range reads a view of
+another kind, which D3D12 leaves undefined. The comment at `DYNAMIC` gives the
+highest title slot seen as about 720,000 `[elsewhere]` (machine not named): that
+leaves about 17,900 slots of margin `[EST]`.
+
+A second way to fail in the same place. On AMD 2^18 dynamic slots ran out in the
+title's bigger places: 27,000 to 35,000 tables a frame, up to 3,285 refused
+`[elsewhere]` (session play-1125-0127, comment at `dynamic_slots`). AMD then got up
+to four times as many. This card cannot: more dynamic slots come out of the title's
+own. A refused table now drops its draw (`draw.rs`, "No room"), so the symptom is
+missing geometry, not a stopped card.
+
+**Measured: the title's heap does not fit** `[record-1127]`, at the start of the
+title, before a frame. The log has
+`host view heaps hold 1000000 views` and then
+`host view heap capped at 1000000; views past it read a null slot count=1245184`.
+The title's view heap is **1,245,184** views. The host keeps 737,855 of them;
+**507,329 are not mirrored, 41% of the heap**. Of those, indices 737,855 to 999,998
+(262,144) read a dynamic slot and 999,999 to 1,245,183 (245,185) read the null slot.
+So site 1 is not a question of margin on this card: the title's heap is a quarter
+larger than the host's whole heap. The note of about 720,000 as the highest slot
+seen (`[elsewhere]`) is the highest *read*, not the heap's size, and says nothing of
+this title on this card.
+
+Not measured on this card: which of those slots shaders read, the highest title slot
+index a run reaches, tables asked and refused a frame, whether any run stalls. The
+run died before a draw. The capped line now also gives `kept=` (the title slots
+mirrored), so a record has the figure without a draw; and the store's heap gate
+fires on a title heap larger than the host's, which it did not before (the lead's
+change to `scripts/metrics`, reported).
+
+How to measure, from a run's log:
+
+- `host view heaps hold 1000000 views` at start: confirms the cap was found.
+- `host view heap capped at`: the title's heap did not fit.
+- `title slot past the host heap`, with `index`: a title slot in the middle range or
+  beyond. Any occurrence is a finding; the largest `index` is the figure.
+- `no free dynamic descriptor slots: a table is not made`: the dynamic slots ran out.
+- Diagnostics builds count tables asked and refused in the copy statistics line.
+- `VICTORY_LATE_WAIT_LISTS` sets how many lists hold their dynamic slots before the
+  flights settle (256). Lower is the first experiment if tables are refused.
+
+### 2. Raw views that read as zeros (wrong data, read as empty; the brief's site 3)
+
+`crates/victory-shader/src/emit/lower.rs` (the comment "a raw read through a
+structured view gives zeros on NVIDIA"); `crates/victory-gpu/src/descriptor/host.rs`
+(`raw_window`, `off_elements`, `view_home`, `buffer_view_ok`). The brief's pointer to
+`crates/victory-gpu/src/host.rs` near line 3763 is this last file, same line.
+
+Mechanism `[code]`. Translated shaders read untyped buffers as raw bytes at
+`element * stride + offset`. On NVIDIA a raw read through a structured view gives
+zeros `[elsewhere]` (upstream PR #193). So the host makes each structured view raw
+when it can: the bytes must start on 16 and be whole dwords. Where they do not:
+
+- On a host with raw twins (AMD), the twin is moved onto 16 bytes.
+- Without twins (this card), a view of a stride that is a multiple of 4 and that is
+  off 16 bytes gets a host copy of its own bytes, so that it starts at 0
+  (`view_home`, on unless `VICTORY_VIEW_BYTES=0`).
+- A view that still cannot be raw stays structured, and reads zeros here.
+- A view the host would refuse is left null (`buffer_view_ok`), and counted in the
+  frame line as "buffer views left null as the host would refuse them".
+
+Two costs follow that AMD does not pay, both unmeasured: one more host copy for every
+such view, each refreshed on its own; and renderer patch 5 (`VICTORY_PORT_CBV`) cannot
+read a table's constant buffer through a raw twin, because there are none. The AMD
+reference of 44.9 ms has patch 5 on (-4.7 ms there `[elsewhere]`, README). **The same
+switches are not the same configuration on this card.** What the patch does here, and
+what was changed about it, is in "Renderer patch 5 on a card without raw twins" below.
+
+Not measured on this card: how many views stay structured, how many get a copy of
+their own, how many are left null, and what patch 5 does without twins.
+
+How to measure: the frame line's count of views left null; a pass whose buffer reads
+as empty, by pass and read path (`docs/agent-brief.md`, "Wrong pixels"); one run with
+`VICTORY_VIEW_BYTES=0` against one without tells what the copies are worth.
+
+### 3. A group barrier some thread never reaches (stall; the brief's site 7)
+
+`crates/victory-shader/src/emit/mod.rs` (`group_sync`); `lower.rs` (`wave_base`).
+
+Mechanism `[code]`. A wait for the whole group that some thread never reaches is
+undefined on the host. NVIDIA waits for every thread, so the group stands until
+Windows resets the card. The default (`VICTORY_GROUP_SYNC` unset or 2) is that every
+barrier waits. The wave64 programs split into two host waves add barriers of their
+own, and a host wave need not get consecutive thread indices (the comment names
+NVIDIA's 8 x 8 groups), so each wave takes its base from an LDS counter behind such
+a barrier.
+
+Measured on this card: the synthetic programs that take that path ran and gave the
+console's results `[wave-1127]`. Not measured: any program of the title.
+
+How to measure: if a run stops with the card reset, one run with
+`VICTORY_GROUP_SYNC=0` tells whether a barrier is what stopped it (it computes wrong
+values for split programs, so it is a test, not a setting); `=1` is the candidate fix.
+
+### 4. Wave size (a pipeline refused, or card time; the brief's site 1)
+
+`lower.rs` (the comment "A host whose waves are at most 32 lanes");
+`crates/victory-gpu/src/host.rs` (`set_host_max_wave`); `wave64_tests.rs`.
+
+Mechanism `[code]`. A console wave64 compute program takes one of three paths on a
+32-lane host: (a) its cross-lane code stays inside 32-lane halves, and it runs as
+waves of 32 unchanged; (b) it crosses halves or shares LDS without barriers, and it
+runs as two host waves that exchange through two dwords, with a group barrier before
+every LDS access; (c) neither can be done, it keeps `WaveSize(64)`, and the card
+refuses the pipeline.
+
+Measured on this card: the lane counts, the refusal of a program left at 64 lanes,
+and right results on paths (a) and (b) for synthetic programs (table above). No
+program lowered for 32 lanes fell to path (c) in the tests.
+
+Not measured: how many of the title's programs take each path, and the card time of
+path (b), which pays barriers AMD does not.
+
+How to measure: `victory translate` over the shader archives with
+`VICTORY_WAVE_WHY=1` lists why a program keeps 64 lanes; the store's
+`dropped_without_pipeline` counts draws lost to a refused pipeline.
+
+### 5. `f32tof16` rounds toward zero (wrong last bit; the brief's site 4)
+
+`lower.rs` (`f16_nearest`, `f16_nearest_on`).
+
+Measured on this card: toward zero, one step below the console's result, and exact
+with `VICTORY_F16_NEAREST=1` `[wave-1127]`. Before this the code had it from an
+RTX 4070 `[elsewhere]`.
+
+Not measured: whether any picture of the title shows it, and what the extra
+instructions cost. The switch is off by default and part of the shader cache's key.
+
+### 6. Fast-math folds (wrong values around NaN; the brief's site 5)
+
+`lower.rs` (`is_nan_f32`, `fract`).
+
+Mechanism `[code]`. The driver does not fold `fcmp uno` away under fast-math, and it
+folds `r > k ? k : r` into a minimum that swallows NaN. Both are written around: NaN
+is tested in integers, and `fract` compares against a threshold that is not the
+value it returns. Nothing to switch, nothing measured on this card.
+
+### 7. Formats the card does not render to, and the stencil plane (the brief's site 6)
+
+`crates/victory-gpu/src/resource.rs` (`target_format`, and the read-back test's
+"512 bytes apart for the stencil plane on NVIDIA, not 256").
+
+Measured on this card: none of the three formats is both a render target and typed
+unordered access (table above), so all three stand-ins are in use: 8-bit RGBA for the
+two 16-bit colour formats, 16-bit float RGBA for R9G9B9E5 `[probe-1127]` with `[code]`.
+
+The copies the code skips ("convert them if a pass turns out to need one"), measured
+on this card with made-up texels `[standin-1127]`: all three kinds between a B4G4R4A4
+target (8-bit RGBA on the host) and texels in the title's format are skipped, in both
+directions: the title's bytes from a buffer into the target, a texture of the
+title's format into the target, and the target into such a texture. A resolve takes
+the same way out (read, not driven by the test). After the copy from a buffer the
+target read all zeros where the title had sent sixteen texels. So a target of one of
+these formats that the title fills or copies, rather than draws, stays as it was:
+empty, not wrong. The skip is not shown to be safe; whether the title ever does it is
+the open question.
+
+A run now answers that. Each kind is counted and warned of once
+(`copy between a stand-in target and title-format texels skipped`, with `kind`), and
+the frame-rate lines carry "copies skipped between a stand-in target and
+title-format texels since the start" with the four counts when any is not zero.
+Before, one warning stood for all of them. The store keeps the four counts as
+`standin.*` (`docs/metrics.md`). The conversion itself is not written: it waits for a
+run that shows a count. So this is a known fault of the picture with a counter on
+it: a count above zero in a run is a rendering fault to fix, most of all for copies
+from a buffer, which are the title's own texels.
+
+Not measured: the memory and card time of the wider stand-ins, and whether the title
+makes any such copy.
+
+## Renderer patch 5 on a card without raw twins
+
+`crates/victory-gpu/src/port_cbv.rs`, `draw.rs` (`State::tables`),
+`descriptor/host.rs` (`constant_raw_at`, `constant_raw_slot_at`);
+`crates/victory-shader/src/emit/lower.rs` (`Lower::constants_raw`,
+`slots_made_afresh`), `shader.rs` (`constants_raw`, `constants_raw_in_slot`).
+
+**What `VICTORY_PORT_CBV=1` did on this card before today** `[code]`, read at
+4eb6cfd. It was half a patch, and it reported itself wrongly.
+
+- A root constant buffer is read as raw bytes through a root SRV. That needs no
+  twin and works here.
+- A table's constant buffer is read through the raw twin of its slot, and this card
+  has no twins. The translation falls back to a constant buffer view, and the host
+  still copies every such buffer into upload memory at every submission
+  (`constant_raw_at` gives up for want of a twin), which is the cost the patch
+  exists to remove.
+- The frame-rate line then counted each of those as "not on 16 bytes", which was not
+  the reason. A line that would have been quoted here from the first run with the
+  patch on.
+
+**Changed, in two parts kept apart** (uncommitted; the lead asks for two commits).
+
+A, always on, nothing but counting changes. `port_cbv::path` names the way a table's
+constant buffer takes; the frame-rate line counts "because the host has no raw
+twins" by itself; one line at start says which way this host takes; and the search
+for the buffer's host copy, whose answer could not be used, is not made.
+
+B, behind a new switch `VICTORY_PORT_CBV_SLOT=1`, off by default. It acts only with
+`VICTORY_PORT_CBV=1` on a host without twins. A table's constant buffer is then read
+as raw bytes through its slot itself, and the host makes that slot the raw view: of
+the title's bytes where they are in place and on 16 bytes, else of the copy. It can
+be done because the host makes a table afresh for every draw whenever the program
+declares a constant buffer in it (`TablePlan`'s `has_cbv`), in dynamic slots it
+fills itself. The shader cache's key carries the switch (`shader_cache.rs`).
+
+**Not measured, and B stays off in every run until it is.** No run of the title has
+used either part. The twin path, which AMD takes, could not be executed on this
+machine: its branch in `State::tables` was reshaped to count through `path`, and the
+only evidence that it does what it did is reading and the unit test of `path`.
+
+What was run `[cbv-1127]`: the program of the existing twin test, translated five
+ways and dispatched on the software adapter, read the same five dwords without
+twins and without the switch (a constant buffer view), without twins and with it (a
+raw view in the slot itself), and with twins (the twin); without the switch the
+translation is byte for byte what it is without the patch, and with twins the
+switch changes nothing of it. On the NVIDIA card `constant_raw_slot_at` made the
+view on 16 bytes and refused 8 bytes off, past the buffer's end and no bytes.
+`State::tables` itself is not driven by any test: its branches were compiled and
+read.
+
+**Who still reads such a slot as a constant buffer** (the lead's condition for B).
+A constant buffer read of a raw view is undefined on the host: on the software
+adapter it removed the device when tried. Each reader, and whether it can meet a
+slot the host filled:
+
+| Reader | Where | Can it meet a host-filled slot? | Now |
+|---|---|---|---|
+| A source chosen between a table made afresh and another slot (a slot picked from the heap, or a table without a constant buffer) | `lower.rs`, the constant buffer handles in `smem` (6914) and in the per-lane load (12445) | Yes, by construction | **Refused**: the program has no translation under the switch (`slots_made_afresh`, tested), with a reason `victory translate` lists. Not known whether the title has such a program |
+| A table that declares a constant buffer and is not made afresh (five ways out of `State::tables`: no table at the root, no heap, a sampler heap or a table off 32 bytes, no host heap, a table longer than the dynamic slots) | `draw.rs`, from 3453 | It would have read the title's own slot, a constant buffer view, as raw bytes | **The draw is dropped** under the switch, as it is for want of dynamic slots, and counted by itself: "tables not made afresh whose draw was dropped for it since the start" in the patch's frame-rate line (a count, where the line's other figures are means per frame, which would print a few as 0), and one warning the first time. (The frame line's "dropped … without a host pipeline" counts it too, among the others.) Read, not driven by a test |
+| The card-side fill that makes a constant buffer view in the slot again | `host/card_steps.rs` 844, `descriptor.rs` 887 (`constant_slot`), under `VICTORY_CARD_STEPS` | Yes | Avoided: the copy under the switch is a plain fill (`defer_fill`), so these fills do not take the card-side step |
+| A slot picked from the heap by a computed index, read as a constant buffer when its stride is 0 | `lower.rs` 6834 | Only if the index lands in the dynamic slots: an index out of the title's range, which is site 1's fault | Unchanged. Not closed |
+| A typed load through a constant buffer's entry | `lower.rs` 12438 (the branch not taken when `typed`) | Yes | Unchanged: it read a constant buffer view as a typed buffer before, and reads a raw view as one now. A fault of kind either way. Not closed |
+| A table entry with no view of the title's, or with a view that is not a constant buffer | `draw.rs`, the other arms of the same match | Yes | Unchanged: the null view is a texture's (`make_null`); a raw read of it was a fault before the switch too. Where the switch itself has nothing to show it puts a null raw view (`null_raw_at`), which reads zeros |
+
+So B is not ready to be believed: two readers are closed by refusing or dropping,
+which is safe and may cost draws; three are as unsafe as they were; and none of it
+has met the title. What decides it is, in this order: `victory translate` with the
+switch over the shader archives (how many programs are refused), then a run with
+its own label, the frame-rate line's counts, and the picture.
+
+## The executable: how its imports resolve
+
+Measured without starting anything `[exe-1127]`. The raw output names the title's
+imports and stays outside this repository.
+
+- Build identity: BLAKE3 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`,
+  CodeView key `2A6912BAEB4F427F4C4C44205044422E1`. 120,181,760 bytes, 10 sections,
+  2 TLS callbacks, 1 export.
+- The executable imports 587 functions from 68 DLLs.
+
+| Image | Imports | Ours (`victory-hle`) | The host's | A title DLL's | Stub (missing) |
+|---|---|---|---|---|---|
+| the executable, by `victory census` | 587 | 94 | 421 | not mapped by census: counted as missing | 72 |
+| the executable, bound | 587 | 94 | 421 | 72 | **0** |
+| the four DLLs it ships beside it, bound | 337 | 47 | 290 | 0 | **0** |
+| the executable, `census --strict` (host pass-through not counted) | 587 | 94 | 0 | | 493 |
+
+**No import lands in a stub.** The 72 that `census` calls missing are all exports of
+four DLLs the title ships beside its executable, and the loader binds every one
+(`census` does not map title DLLs, as `docs/architecture.md` says, and its output
+does not say so: its "missing" column is not the stub count). So
+the layer has no backlog of unimplemented imports for this build; what is left is
+whether the 94 + 47 of ours and the 711 passed to the host behave as the title
+expects, which only a run shows.
+
+## The frame-rate sites of this build (reported, not checked here)
+
+Reported by the agent `victory-lead` on 2026-11-27, from its own comparison of the
+executable on disk with what `victory-loader`'s `frame_rate::apply` expects before it
+writes; not repeated by the writer of this file. `victory run` applies the patch only
+with `--execute` (`apps/victory/src/run.rs`), so binding alone cannot show it.
+
+- All three sites match byte for byte: the two load sites (56 and 58 bytes) and the
+  simulation-rate site (25 bytes).
+- So on this build the title's 30 a second can be lifted (`VICTORY_FRAME_INTERVAL_MS`,
+  `VICTORY_TITLE_FPS`), and with the third site there the simulation does not run
+  at twice its speed at 60.
+
+Nothing was run: whether the title holds 60, or what an uncapped frame costs on this
+card, is not known.
+
+## The first frames in the world: waiting for the driver's compiler
+
+`[world-1127]`. On the start screens both runs held the title's 30 a second. In the
+world the frames took 300 to 4,500 ms (the second run: 22 frame lines over 100 ms,
+390 ms on average).
+
+**The cause, from the logs' own figures: the title's threads waited for pipelines.**
+The recording line says how long the title's recording threads waited for host
+pipelines in a frame. The budget for that is 500 ms a frame for all threads together
+(`VICTORY_PIPELINE_WAIT_MS`, `pipeline/make.rs`). In the world it was used up:
+465 to 527 ms in 20 of the second run's 32 lines, and 438 to 572 ms in the last
+eight of the first's. Meanwhile 400 to 1,100 pipelines stood queued for the
+13 workers (`(N being made)` in the frame line), and 500 to 2,300 draws a frame were
+dropped for want of theirs. The card was about 21% busy; the submitting thread
+worked about 105 ms a frame. So the frame time was the wait, not our preparing and
+not the card.
+
+Why so many: the card's driver compiles each pipeline from its DXIL the first time,
+and nothing had been compiled on this card before. The layer knew 83,580 of the
+title's pipelines from earlier runs and started 1,591 early, but the driver's cache
+was empty. The workers cleared about 650 in two minutes while the title added more:
+some 2 s of a worker's time each, beside the title's threads on the same cores.
+Five were refused for want of memory in the first run, none in the second, and the
+driver's compiler crashed on three in all (caught; those pipelines left out).
+
+**What addresses it:** making the pipelines before a run, which `victory warm`
+does. It ran after these runs (`warm-20261127.log`): 88,589 pipelines known, 0 made
+before on this card, 1,973 to make on 4 processes, the first 1,000 in 168 s. Not
+known yet: whether a run after it still waits. The figure to read is the recording
+line's `ms waiting for pipelines`, near 0 on the start screens of these runs.
+
+Also seen, not addressed: per list call the recording took about 40 us here
+(the second run: 35,425 calls in 1,405 ms a frame, all recording threads, the
+pipeline waits apart), about six times the AMD study's (36,000 calls in 230 ms).
+An earlier version of this paragraph said 14 us; that was a misreading, and the
+warm run after it gives the same 40 us (`[warm-1128]`). And the first of these
+runs ended on our own heap refusing 6 MB while the driver's compiler held the
+host's commit: Rust's abort, `memory allocation of ... failed` on stderr only,
+nothing in `crashes.log`. Since then the global allocator writes such a refusal
+to `crashes.log` (`refused.rs`, `xmem::allocation_refused`).
+
+## The list threads waited on one lock: copies of views' own bytes
+
+`[warm-1128]`, `[profile-1128]`, `[unlocked-1128]`.
+
+**With the pipelines warm, the frame was 200 to 280 ms in the world** `[warm-1128]`:
+0 ms waiting for pipelines, preparing 50 to 70 ms (copies about 22 ms for 100 MB,
+copying back about 37 ms for 42 MB), the card 20 to 47 ms, the title's threads 130 to
+185 ms a frame waiting at presents. The list calls cost about 40 us each (35,000 a
+frame in 1.2 to 1.8 s on our threads), as in `[world-1127]`; the AMD study had
+6.4 us.
+
+**The renderer patches were not measured** `[patches-1128]`. Patch 5 changes the
+translation, so none of its pipelines were in the driver's cache: 340 to 807 being
+made in the frame lines (0 in `[warm-1128]`), the card about 5 ms busy, the process
+3.8 s of processor time a frame against 0.85 s. That run's 450 to 550 ms is the
+compiler's. `victory warm --used` with `VICTORY_PORT_CBV=1` made those 2,962 pipelines
+afterwards (1,086 s; two runs of the lead's went beside it and are not counted).
+
+**Where the 40 us go** `[profile-1128]`. The eight `victory-list` threads used about
+16.5 s of processor time each in the 120 s sampled: 85% of their samples are waits.
+78% of all their samples wait in `descriptor::host::view_home`, on the one lock of
+`shadow::exact`: from `buffer_copy` under `draw::readable` (`is_texture_view`,
+`State::tables`) and from `buffer_srv` under `make_listed`. `victory-submit` spends
+78% waiting for translated lists. So the list calls are slow for waiting, not for
+their work.
+
+What waited there: on a card without raw twins, a buffer view off 16 bytes gets a copy
+of its own bytes (`view_home`, site 3). The world asks for 1,600 to 3,700 such copies
+a frame and makes 200 to 620 of them (about 4,000 kept). `exact` held its lock while
+it made one (a committed resource, made resident, mapped) and, at each new one once
+256 were kept, while it looked through every copy kept for idle ones (two calls into
+the driver's object each). This is the price of the missing twins that site 3 left
+unmeasured.
+
+**Changed**, uncommitted, `shadow.rs`, off by default:
+- `VICTORY_EXACT_UNLOCKED=1`: the new copy's buffer is made with the lock let go (a
+  copy two threads made at once is counted and one is dropped); the look for idle ones
+  runs once every eighth of the map's size in new copies; the copies it lets go are
+  freed with the lock let go. What is made, kept and handed out is the same.
+- `VICTORY_EXACT_REUSE=1`: a copy let go that nothing else holds (no list, and no slot
+  shows its buffer: as before it was freed) leaves its buffer, mapped, to the next copy
+  of the same size, up to 256 MB in all.
+- Tests on the card: `threads_asking_at_once_share_one_copy_of_a_view`,
+  `a_copy_let_go_leaves_its_buffer_to_the_next_of_its_size`. Shared with AMD, where
+  few views take this path; not measured there.
+
+**Measured, the first** `[unlocked-1128]` (before the freeing outside the lock and the
+reuse): world frames 167 to 253 ms against 320 to 516 ms in `[profile-1128]`; a list
+call 30 to 39 us against 57 to 85 us; the list threads' waits in `view_home` from
+about 78% of their samples to 31%, and 57% of their samples now with nothing to do.
+`victory-submit` still waits 67% for lists, the title's threads 100 to 145 ms at
+presents. Two caveats: the places differ (about 3,500 draws a frame against 6,000 to
+8,000), and it was the first run of a new build, which another fork reports to be
+slow on NVIDIA throughout (item below); so the gain is a bound from below, not a
+figure. Left in `view_home`: making the buffers (`resident`, `shared_buffer`), about
+400 a frame, which the reuse is for.
+
+**Measured, with the reuse** `[reuse-1128]` (run `20261128-121536-reuse`, the 10:14
+build, the first run of it, the user in a sunlit indoor room): world frames 116 to
+168 ms once settled (from about 150 s on), against 167 to 253 ms in `[unlocked-1128]`;
+140 copies of views' own bytes a frame made, every one of them on a kept buffer, none
+made by two threads at once. The list threads' samples are now 65% waiting for work
+(32,000 list calls a frame in 197 ms on all threads, about 6 us each, against 30 to
+39 us). The wall moved to `victory-submit`: it works 122 ms of a 125 ms frame, of
+that about 27 ms in `send_late` waiting for the `victory-wide` threads' span
+refreshes, 27.5 ms waiting for the card where title memory is read under shader writes
+(two fills of upload memory, 19.2 and 8.3 ms), 8.7 ms asking the write watch, 10.7 ms
+putting title bytes under flights' writes. Same caveats as above: one run, a different
+place, the first run of the build.
+
+## Blocks of sunlight in the sun's shadows
+
+`[reuse-1128]`. The user's screenshot of that run: a room lit through windows, the
+sunlight on walls and on a person in square blocks with stepped edges, lit where it
+should be shadowed.
+
+Not the programs that did not translate: the six wave64 programs dropped in that run
+are particle visibility (`GpuParticleUpdate:CS_Visibility`), two decal programs
+(`vfx_triangleClip`) and three water-light programs. Every shadow program the run used
+translated and was bound (`shadowmask:CS_TraceShadowRays_Checkerboard`,
+`CS_GenerateShadowMasks_Checkerboard_NoHair`, `CS_DenoiseShadowMaskLDSPacked`,
+`sr_tracing:CS_RaytraceShadows_Mixed`, `tiled_lighting:CS_ShadowRevealTiles` and
+others).
+
+The likely cause (not yet shown on screen): the sun's shadows are ray traced in the
+tiles the title picks for it (`docs/fork-ray-tracing.md`), and the rays walk
+structures that only the title's builder programs unpack or build. The builder is off
+by default (`VICTORY_BVH_BUILDER`); the log says "dropped 290 to 298 a frame without a
+host pipeline: a stage of the ray-tracing structure builder, which is off", and "per
+frame 16 dispatches that read, 0 that build". So every traced ray misses and each
+traced tile is fully lit.
+
+Checked offline on this card: all 52 builder programs of `xboxbvhbuilder.dll`
+translate, validate and make host pipelines (`victory translate --validate
+--pipelines`), so the builder's all-or-none rule will let it run. Not run with the
+title on this card yet. On the RX 7900 XTX it cost about 40 ms of the card a frame,
+and dynamic structures overlapped (`docs/fork-ray-tracing.md`, known gaps).
+
+**Run with the builder** `[bvh-1128]` (run `20261128-122927-bvh`, the switches of
+`[reuse-1128]` plus `VICTORY_BVH_BUILDER=1`): the title crashed 29 s after the first
+shader that reads by address was made, at frame 2295 (2 min 15 s of game time), a
+write to address 0 in the title's code at image `+0x23cf683`, an address seen in no
+other run. The log has no line from the builder's all-or-none rule. Not proven to be
+the builder, but it is what the fork's notes warn of: a builder that is partly right
+writes bad sizes or bounds into title memory, and the title follows them. Next:
+`VICTORY_BVH_QUARANTINE=1` beside it, which keeps the builder's stores out of title
+memory (the title then reads no sizes back; a check, not a way to play).
+
+**Run with the builder quarantined** `[bvhq-1128]` (run `20261128-123713-bvhq`): it
+ended on loading into the world as well, at 12:41:13, before any builder dispatch.
+This time the log says why: our heap refused 31,457,472 bytes, "System commit: 82294
+MiB of 82311 MiB in use, 17 MiB free", and Rust aborted (0xc0000409 at
+`std::alloc::rust_oom`). So the machine's commit, not the builder, ended this run, and
+it may have ended `[bvh-1128]` too (a title allocation that came back null).
+
+Why the commit is short: after 11 days up, the kernel holds 14.4 GB of paged pool and
+3.1 GB of nonpaged (read 12:50, no title running; commit 59.5 GB of 75.6 GB in use,
+processes' private memory 33.9 GB in all). The largest pool tag is `Toke`, 4.98 GB in
+2,400,510 outstanding access tokens, with `SeAt` 879 MB and `SeTd` 322 MB beside it:
+tokens referenced and never let go, by no process's handles (the most handles is
+lsass's, 44,174). Not ours to find from here; a restart frees it. The page file is
+system-managed (10 GB now, about 17 GB at the end of the run). The question for the
+builder stays open.
+
+**After the restart** (13:30): `[bvhq-1128b]` (the user's run 20261128-133843, quarantined)
+held for its 6 minutes: world p50 104.7 ms over 37 frames (91 to 494), about 280 builder
+dispatches a frame, the card's memory 11.5 GB of a 13.6 GB budget (10.0 GB in
+`[reuse-1128]`) and once "no room for more" textures. The user: "graphics are worse, but
+fps improved". The frame figure is after a restart and on another build (12:50), so
+it does not compare with `[reuse-1128]`'s.
+
+`[bvh2-1128]` (scene run 01-bvh2-20261128-135040, unattended, frozen saves
+`saves-fixed\after-1338`, the build of 13:50, `VICTORY_BVH_BUILDER=1` without
+quarantine): no crash, world reached in 54 s, about 255 builder dispatches a frame.
+The view is the same at +60 and +240 s (Lucia at a cell window, sunlit).
+
+**The builder ran out of pages to bring in.** Pages a shader touched with no copy are
+brought in from the faults, 128 a frame and 2,048 in all (`memory.rs` `FAULTS_ALL`,
+set after run light-4, where wrong structures sent rays everywhere and took every page
+in seconds). In `[bvh2-1128]` the 2,048 were gone by frame 1534, about ten seconds into
+the world; from then on 70 to 290 pages a frame read zeros or dropped their stores,
+for the whole run, with 12,054 pages (753 MB) held of the 4,096 MB allowed. Changed,
+uncommitted: `VICTORY_MEMORY_FAULT_PAGES=<n>` in place of the 2,048 (unset: as
+before), and a warning once when the number is reached.
+
+**The sunroom, unattended** (the research assistant's scene `sunroom`: skip the bar
+cutscene, turn right, step back; pictures at +6, +36, +96 s; the same view each run):
+- `[reuse3-1128]` (02-reuse3, no builder): the square blocks of sunlight on the wall,
+  the partition, the toilet and the bunk, as in the user's screenshot. World p50 98.8 ms
+  over 35 frames (77 to 156).
+- `[bvhq2-1128]` (04-bvhq2, builder quarantined): fewer blocks; the toilet and sink
+  lit whole, the cell window's bars drawn where reuse3 has a flat glow. Blocks left on
+  the wall beside the door and at the right edge. Not worse than reuse3 in this view.
+- `[bvh3-1128]` (05-bvh3, build of 14:18, builder with `VICTORY_MEMORY_FAULT_PAGES=16384`):
+  the picture is about bvhq2's, the blocks left in the same places. The pages held
+  doubled (23,400, 1.46 GB, against 12,054), and per frame about 290 pages still had
+  no copy, of them about 235 "turned down": addresses that are not title memory the
+  layer knows (`possible`), the walk of a structure that is not right. Only 2 to 9 a
+  frame were brought in. World p50 176 ms over 33 frames (130 to 294).
+
+So the blocks that remain with the builder are not for want of pages: rays and builder
+stages follow addresses that lead nowhere, which is the known gap of
+`docs/fork-ray-tracing.md` (dynamic structures overlap; the title reads their
+compacted sizes back from a buffer and gets old ones). `VICTORY_MEMORY_FAULT_PAGES`
+stays unset (it costs 700 MB and frames and mends nothing seen); the switch is kept
+for the next look at that gap.
+
+## The compute programs the card refused
+
+`[shaders-1128]`, the twelve of `[warm-1128]` and `[unlocked-1128]`. Uncommitted;
+all on a host of 32-lane waves only (`host_max_wave() == 32`), except the warm list.
+`TRANSLATOR_VERSION` goes from 2 to 3 and `VICTORY_WAVE_GUARDS`, `VICTORY_THREAD_TICKET`
+join the cache key, so every host translates and warms once again (with
+`VICTORY_HOST_WAVE=64` all 2,763 compute programs come out hash for hash as before).
+
+- **Three did not translate** (17af85f170e66f30, 477b52e73ddeb6f2, 8b437ab61d8008fe,
+  "a lane mask exchanged where not every lane runs"): stages of the upscaler library,
+  each waiting at 0x218 for the stage before in a loop over a lane mask, in a region
+  only some lanes run. Now, when no other form translates a program at all, it takes
+  the wave-wide form, the whole console wave going round the loop together (on by
+  default; `VICTORY_WAVE_WIDE=0` off; `emit/mod.rs` `WideForm`). The other fork does the
+  same for this shape (`driver_loop`, 3bcc96f, codec_d). Translated, validated and made
+  (`warm --these`); not dispatched with the title. Its loops end at 4,096 rounds,
+  where the console waits up to 65,536.
+- **Seven were refused with E_INVALIDARG**: all seven went to the driver at
+  `WaveSize(64)` (`VICTORY_WAVE_WHY=1`), which a 32-lane card refuses; 28 of the title's
+  2,763 compute containers were so. Now such a program is refused at translation
+  ("a wave of 64 lanes on a host of 32-lane waves", after 3bcc96f), and descriptors
+  loaded inside a skip are traced for the lanes that use them (`resource::with_guards`,
+  `VICTORY_WAVE_GUARDS=0` as before), which gives 2da4beb386509b77 an exact form of
+  32-lane waves: made by default. `VICTORY_WAVE_WIDE=2` gives the wave-wide form to the
+  programs that would keep 64 lanes: 369c, 5dc3, 6f22, 926c made too; 02384a (groups of
+  128) and 6b82 (1,024) still not. Off by default: the other fork reports that form of
+  5dc3 and 6f22 about 15 ms of card time a frame and dark tiles of open water, and
+  leaves them out (`make.rs` `water_light_left_out`, 672442b, f149e26). Across all
+  2,763: 2,736 emitted at the defaults, 2,757 with `=2`.
+- **Two crashed the driver's compiler** (shaders 1c02f8131c508c75, fc0dcb1f5312423f):
+  null-pointer faults in `[world-1127]`, among five compute pipelines refused with
+  E_OUTOFMEMORY in the same six seconds. The compiler ran out of memory in the title's
+  process; made alone, both compile (16 s each) and validate. `victory warm` now retries
+  an entry that only a run put in `warm-bad.txt`, in a child process, and marks it
+  made (`pipeline/known.rs`, `apps/victory/src/warm.rs`).
+- **Thread ids in groups of more than one dimension** (after 854f57f, 2dc3df1,
+  regiumlepidi): measured here, the old rounding gives 32 of 64 threads in a 32 x 2
+  group and 64 of 128 in 64 x 2 and 32 x 4; right in 8 x 8, 16 x 4, 16 x 16 and the
+  1-D groups tried. Such groups now take their threads from an LDS counter
+  (`VICTORY_THREAD_TICKET=0` as before). Three of the title's programs change, all
+  8 x 8, where the rounding was right: robustness, not the cracking.
+
+Not done: the other fork's pair meetings (4f49709, 89cfae2), about 600 lines in code that
+has diverged, for 02384a alone.
+
+## Device method 0x1c8: pipelines the title goes without
+
+`[probe-1128]`: run `20261128-001252-probe1c8` launched by the lead, with
+`VICTORY_PIPELINE_PROBE` (the first 8 calls of 0x1c8 and of 0x218 written to
+`F:\Dev\victory-data\probes\1c8`, outside the repo). In `warm60` the title called
+0x1c8 16,384 times or more in the first 2 s of loading and every call failed (E_NOTIMPL,
+`device.rs`); the title then goes without that pipeline, silently. Its draws never
+reach the layer, so they are not in any "dropped" count. On AMD it fails the same way.
+It is the likeliest cause of the missing people and still faces the user reported; not
+shown yet.
+
+What the call is, from the title's code and the probe:
+- Called from a job callback (title `0x1424774c0`) queued by `0x1424772f0`, as
+  `(device, description, iid, out)`. The job walks every node of a hash multimap with
+  one key and makes a pipeline from each node's description at node+0x40: a table filled
+  earlier, most likely from a pipeline cache loaded at start.
+- The description: our `RootSignature` (its words in the log are our vtable, refs, a
+  0x70-byte blob), then six (pointer, size) pairs, then zeros (0x68 bytes):
+  packed register state (piece 0, 0x17c-0x18c B); vertex input signature (piece 1, holds
+  `POSITION`); GFX10 code in GPU memory and a resource table for each of two stages
+  (pieces 2+3, 4+5; 32-byte entries of type 0x41/0x42). Pairs 3-4 are zero in 3 of 8
+  calls: an absent stage, not fewer pairs.
+- **The code is not in the title's shader containers.** Of 26,794 native programs in the
+  26,599 containers of content files under 2 GiB, none starts with a probed piece's first
+  32 bytes; 16-byte windows of distinct dwords from 13 code pieces (1,365 windows) found
+  one partial hit (9 of 36 windows of one piece, in `PS_BlitColour`). So 0x1c8 cannot be
+  answered with the pipeline 0x50 would make for a known container.
+- Nor are the bytes stored as they are: piece 1's first 48 bytes are in no archive, the
+  executable or the title's storage (all 125 GB read). They come through DirectStorage,
+  which the title opened every archive with half a second before the first call:
+  compressed in a request.
+
+So writing 0x1c8 means decoding the register block (blend, depth, raster, target
+formats), the input signature and the resource tables, and translating raw GFX10 code
+from them instead of from a container's records. Not started; days of work, each part
+checked only by a run.
+
+### 0x1c8 written, behind `VICTORY_PIPELINE_1C8=1` (not run with the title yet)
+
+`[1c8-1128]`: no run of the title. The eight probed calls of `[probe-1128]` read by a
+scratch tool (outside the repo) through the layer's decoder
+(`crates/victory-gpu/src/pipeline/precompiled`) and `victory_shader::emit::translate`,
+2026-11-28 08:40 NZST; commit 4eb6cfd with the day's changes and this work, uncommitted;
+no switches. The stream state compared against is the pipeline book of the earlier runs
+(`known-pipelines.bin`).
+
+What the description is (the layouts are in the module notes of
+`pipeline/precompiled/state.rs` and `stage.rs`):
+- Piece 0 is the state as values of the console GPU's registers, 0x17c bytes, and 8 more
+  with a pixel stage. 26 words are read as registers, matched by their values across the
+  eight calls (shader resources, the pixel inputs, the export formats, clip, cull, depth
+  and stencil, target masks, blend, binning), and three more with a pixel stage, for
+  its interpolants. Piece 1 names what the PC description names by number: target and
+  depth formats, the topology type, the sample mask, the input layout. Pieces 2 and 3
+  are the pixel stage, 4 and 5 the vertex stage: code, and the resources it reads (the
+  records are a container program's used-resource entries, field for field), ending in
+  the shader's 16-byte hash.
+- **Correction to the above: the shader of every probed stage is in the containers; its
+  code is not.** Each of the 13 probed code pieces has exactly one program in the title's
+  shader archive that begins with the same 24 bytes (the hash, in two `v_nop`s). The
+  code after it differs because it is compiled again for the pipeline: the vertex
+  program fetches its vertices itself (a table of buffer descriptors in `s[0:1]`, the
+  first vertex in `s2`) where the container's calls a fetch routine, and the pixel
+  program exports in the target's export format (two 16-bit floats a dword) where the
+  container's has a patch for each format. The earlier search looked for 32 bytes and
+  for windows of code, and so missed it.
+- For 5 of the 8 calls (2, 3, 4, 6, 7) the book has a stream pipeline of exactly the same
+  shaders whose state is the decoded one in every field that changes what is drawn:
+  blend and write masks, cull mode and winding, depth clip, depth and stencil, topology,
+  target and depth formats, the input layout with its offsets worked out, and no depth
+  bias, alpha to coverage or multisampling. Call 5's nearest (of 11) differs in having
+  no depth buffer and nothing else; call 8's one is another pipeline (triangles, nothing
+  culled); call 1 has none.
+
+What the layer does with it: each stage becomes a container of our own (the program
+with its fetch rewritten into vertex inputs and its packed exports unpacked, in the
+form `victory_shader::native` reads, with signatures), and the state a `GraphicsState`;
+both go the way a stream's do. Nothing in `victory-shader` changed, so the translator's
+fingerprint and the shader cache are as they were.
+
+Offline, all 8 probed calls come out as containers that translate, and each of the 13
+stages binds what its container twin binds (the same user-data dwords, static samplers
+and root views). That is all that is shown: **no pixel of such a pipeline has been drawn**.
+Every probed call is a screen blit or an immediate-mode draw; none is a pipeline of the
+world. What a world pipeline holds that these do not (more than three interpolants, a
+pixel program that discards or writes depth, skinned or instanced vertex fetches, integer
+targets, depth bias, alpha to coverage) is refused, counted by kind, and with
+`VICTORY_PIPELINE_PROBE` the first call of each kind is written out (`1c8-1001-desc.bin`
+and its pieces, then 1002 and so on; a kind is a reason and where it was met):
+the first run's log says which kinds matter, in the lines "a precompiled pipeline that is
+not understood" and "precompiled pipelines so far".
+
+What is not understood is held to the first description of the run. Every other word of
+pieces 0 and 1, every bit of a decoded word that no field read covers, and the two
+header fields of a program's metadata whose meaning is not known must hold what the
+first description that got that far held there: the ones with a pixel stage and the ones
+without each have their own first, and so do vertex and pixel programs. One that differs
+is refused by the offset of the word. No value read out of a description is in the
+source (an earlier draft had the probed words as a table; the asset policy forbids
+that), and the tests make their own first description. The price: the first description
+is taken on trust. If it sets something the layer does not decode, those that set it too
+are made without it and all others refused. The line "what is not understood of a
+description is held to the first one's" gives a short hash of what was learned, by which
+two runs can be told to have learned the same.
+
+What the host state leaves at its default is what the title's streams never set: of the
+85,826 stream pipelines with a state in the book, none has a strip cut value, alpha to
+coverage, multisampling, a logic operation or a fill mode other than solid. 4,498 have a
+depth bias, 116 conservative rasterization and 224 the depth bounds test; the first two
+are not decoded (a block that differs from the run's first in any word not understood
+is refused), the third is read from its bit of the depth register as AMD documents it,
+which no probed call had set.
+
+Not known: whether the block has room for a fourth interpolant (one size was seen);
+which word holds depth bias, alpha to coverage or the sample count; what the words at
++0x170 are without a pixel stage; where the vertex stage's lane count is (64 is taken:
+every twin is a 64-lane program).
+
+An alternative that needs no translation of these programs: answer 0x1c8 with the
+container that has the same hash (the twin), and take only the state from the
+description. Not built: it needs every container indexed by its hash before the first
+call, and the twin's stage data instead of the registers'.
+
+AMD: the method fails there the same way and this path is shared; this PC cannot test it.
+
+### 0x1c8 run with the title `[1c8-1128b]`
+
+Scene run 03-1c8-20261128-140332 (unattended, frozen saves, the 13:50 build, the reuse
+switches plus `VICTORY_PIPELINE_1C8=1`, probes to `probes\1c8-run1`): no crash; 32
+pipelines made and 24,900 refused, of them 11,557 "no vertex stage" (likely mesh
+pipelines), 5,972 "a register block of a size not seen (0x18c)", 3,834 "a pipeline
+metadata word that differs from the first description's (0xc)", 1,206 at register word
+0xf4, 1,104 "a resource of a root type not seen". People are drawn in the bar cutscene
+with and without the switch (pictures of 03-1c8 and of the drive run of 13:56), so the
+missing people the user saw are not in this cutscene. Next: a subagent extends the decoder
+for the three largest kinds, offline from the probes, in its own worktree.
+
+## The shader scan (reported, not checked here)
+
+Reported by the agent `victory-lead` on 2026-11-27 from two runs of `victory shaders`,
+the NVIDIA card named: over the first content folder, 555 s, and over the finished
+download, 235 s with the cache made (see the content folder's fault below). Both
+gave the same counts; the second read 94 files where the first read 90. Not
+repeated by the writer of this file.
+
+- 25,787 programs in the cache and 198 without a translation: 25,985, the total of
+  the AMD study (`docs/findings.md`).
+- Of the 198, 195 are geometry shaders, the AMD study's "unused geometry shaders",
+  and 3 belong to an upscaler's library shipped beside the title, not to the title.
+  Those 3 are refused for a lane mask exchanged where not every lane runs.
+- So no program of the title's own is refused for its wave size on this card, as
+  far as that scan saw (site 4). How many take each wave path is still not counted.
+- The scan left out 16 files of more than 2 GiB each, by its own limit. The AMD
+  study's scan had the same limit and the totals agree, so nothing is known to hide
+  in them; a later build whose total falls short would be the reason to look.
+
+## Faults found, and what they were
+
+None of the title's yet: no run.
+
+- **Both test commands failed as the tree was handed over** `[base-1127]`: the build
+  and both clippy passes passed; the default features gave 1,063 passed, 1 failed,
+  45 ignored, and all features 1,122 passed, 1 failed, 46 ignored. The one was in
+  `xtask`:
+  `switches::documented_switches_are_read` reported a switch the documents name and
+  no Rust source reads, named in `CLAUDE.md` and `docs/agent-brief.md`. Both wrote
+  the family of renderer port switches as their common prefix and a star, which the
+  check reads as a switch of that shorter name. It was the wording, not the code.
+  Both files now name one real switch of the family, and the test passes. Run again
+  after that, all features one test at a time: 1,123 passed, none failed, 46
+  ignored. The default features run again met the next fault instead.
+  With every change of 2026-11-27 in the tree `[after-1127]`: the build and both
+  clippy passes passed; default features 1,069 passed, 0 failed, 45 ignored; all
+  features 1,128 passed, 0 failed, 46 ignored. (The default run is the one the next
+  fault strikes now and then; this time it did not.)
+- **The write-watch tests of `victory-gpu` fail now and then on this PC when the
+  whole crate's tests run in parallel** `[flake-1127]`. Of 14 such runs (2 by
+  `cargo test --workspace`, 12 of the test program by itself) 5 failed, each time in
+  `watch`: once `port7_tests::no_write_is_lost_with_port_7` ("round 215, page 1:
+  145192 is not after 145195"), and in the others one or two of
+  `tests::a_block_just_written_rests`, `a_write_is_reported_at_every_checked_view`,
+  `a_write_opens_the_view_it_goes_through`,
+  `what_is_put_in_beside_the_guards_is_told_at_every_view` and
+  `what_the_kernel_writes_through_is_not_guarded_for_another_view` (a page told as
+  written before the test wrote, or a view not opened). The same tests passed 20 of
+  20 times with only the 48 `watch` tests running in parallel, the four port 7 tests
+  40 of 40 times by themselves, and the whole crate 2 of 2 times one test at a time
+  (all features). So it takes the other tests in the same process.
+
+  **What it was** `[flake2-1127]`: the tests, not a write the title would lose. The
+  journal's standing asking (`watch::ask_once`), the guards and the heaps' sync are
+  one each for the process and are written for one submitting thread, which is what
+  the title has. The tests are many submitters in one process: every test that
+  submits lists stands an asking of its own and ends whichever stands.
+
+  - Which tests: the port 7 test run beside one other module at a time, 12 runs
+    each, failed 7 times beside `host`, 2 beside `resource` (which submits through
+    `host`), and never beside `descriptor`, `shadow` or `pipeline` with `indirect`.
+  - How a write is lost, read in `watch.rs` and not seen happen: a thread whose
+    `ask_once` finds another thread's asking standing skips its first part, and its
+    second part (`ask_rest`) takes the ranges that stand, adds its own and lets all
+    of them stand under a new number. Ranges another thread ended meanwhile stand
+    again, as if asked now. Whoever reads such a range is answered from the journal
+    without the kernel being asked, and a write made since is not seen. It takes two
+    threads inside `ask_once` at once.
+  - **The title cannot have two** `[code]`, read at 4eb6cfd with the day's changes.
+    There is one `Host` for the process (`static HOST`, `host.rs`). Outside tests,
+    `ask_once` and `ask_once_end` are called only in `Host::submit` and in what only
+    it calls (`settle_stale`, `HostList::run_deferred`), and `ask_ahead` and
+    `ask_ahead_done` only from the refresh batch that `submit` makes and flushes.
+    `submit` holds the host's submission lock from before the first of them to after
+    the last. Nothing outside `victory-gpu` calls them (`pub(crate)`). In the tests
+    the others are: helpers of `host`'s refresh tests and the `watch` tests, which
+    call them directly, under locks of their own or none. So the lost write is the
+    tests', and no run of the title needs it answered. It would become the title's
+    the day a second thread submits or asks ahead outside that lock.
+  - **So that the day is seen** (in every build, not in tests alone): `Host::submit`
+    marks its thread while it holds the lock (`watch::in_submission`), and each of
+    the four functions counts a call from a thread without the mark and warns of it
+    at the first, second, fourth... ("the standing asking used outside a
+    submission"). Nothing else changes; the call goes on. In a run of the title the
+    warning is not expected at all: one would mean the reading above is wrong, or
+    no longer true. Checked in the tests with a printout since removed: the lists
+    the `resource`, `pipeline`, `indirect` and `texture` tests submit through the
+    host stood and ended their askings inside the mark, and the only callers
+    outside it were the tests named above, which call the functions themselves.
+    An assertion was asked for and not made: the build that runs the title
+    (`diag`) has no debug assertions, and in the tests' build it would fail the
+    tests that call directly.
+  - Changed, in tests only (`#[cfg(test)]`, nothing of it is compiled otherwise):
+    the port 7 test holds the standing asking alone, and whoever else stands or ends
+    one waits for it (`watch::standing_in_test`); and the `watch` tests' helper that
+    maps two views tells the guards of the fresh addresses first, as the runtime
+    does and as the helpers of `host`, `land` and `shadow` already did; and that
+    helper maps its views holding off every change of mapping
+    (`title_memory_reading`), for the third cause below.
+  - **The third cause, shown** `[flake3-1127]`: a test's fresh memory given an
+    address another test had just let go of inside a change of mapping
+    (`title_memory_remapping`). The guards leave a block alone while a change of
+    mapping that took it is under way (`Guards::changing`, `left_alone`), so the
+    fresh view there was never guarded and every asking told its page as written:
+    "nothing written yet" failed, or a view was not opened. A printout in
+    `left_alone`, since removed, caught 3 failing runs in 21, of three different
+    view tests, and in each the failing test's own block was under another
+    thread's change of mapping, and in none under a kernel write. Mapping the two
+    views while holding off changes of mapping keeps such an address from being
+    given to the helper before the change that freed it is done.
+  - Measured, the whole crate's tests in parallel, default features. With and
+    without the first change, turn about, 16 runs each: 2 failed with it, 7 without;
+    the port 7 test failed in 4 of the 7 and in none with it. With the first two
+    changes: the view tests failed in 7 of 67 runs, and
+    `unchanged_ranges_are_known` in 1. With all three: **36 of 36 passed**
+    (22:28 to 22:38, the printout still compiled in, as `eprintln!` only). Beside
+    `host` alone with the first change: 14 of 14 (5 of 12 before).
+
+  **Not closed, and not seen since the third change.** Each was seen once or twice
+  before it; 36 runs are too few to call any of them gone:
+  - `host::refresh_tests::unchanged_ranges_are_known` (1 of the last 20 runs: a
+    write "at its end" not seen). This is the lost write above: the test stands
+    askings of its own, outside the submission lock, beside other tests'
+    submissions, which the title cannot do. It asks again where it expects "nothing
+    new" and cannot where it expects a write. A fault of the test's, not a flake of
+    the code under it; the change only keeps such tests off the port 7 test.
+  - `descriptor::tests::records_copied_as_bytes_are_made_at_the_next_sync` (2 of 12
+    runs with the first change; in none of the 36 other runs with it, nor of the 30
+    without). `sync_heaps` goes over
+    every heap of the process, so another test's submission can take this test's
+    write first. Read, not shown.
+  - `watch::tests::what_the_title_puts_in_beside_a_guard_is_told` does not end:
+    seen twice (once before any change, once with the first), the test turning for
+    ever in its own loop, which takes "cannot" for another test's change of mapping
+    and tries again. `cargo test` then hangs. Its loop waits on the same changes
+    of mapping as the third cause; whether it was that is not shown. (An earlier
+    printout for the third cause, over 10 runs that all passed, found nothing; it
+    was the failing runs that showed it.)
+  - Under another program's load the port 7 test of the journal's parts
+    (`a_fresh_number_sees_every_lower_note_and_nobody_deadlocks`) ran into its own
+    60 s limit in 5 runs of 5 while the shader scan of another agent used every
+    core, and once before that scan, for a reason not known. With the PC to itself
+    the same runs took 17 to 21 s and passed 10 of 10. A limit of time, not a
+    deadlock found.
+
+  So the default command can be trusted again on this PC as far as 36 runs go;
+  `-- --test-threads=1` stays the way to run the crate's tests where the answer
+  must be the same every time. What would close the rest for certain is one
+  submitter at a time among the tests, a larger change to how the tests share the
+  process, not made. `docs/findings.md` has a rare lost write of the same kind on AMD
+  (6 of 200 runs) as found and closed; whether that was this is not known.
+
+  After these changes `[after2-1127]`: the build and both clippy passes passed;
+  default features 1,069 passed, 0 failed, 45 ignored; all features 1,128 passed, 0
+  failed, 46 ignored; the asset policy passed.
+
+- **The first run crashed: the host's commit was short of what the console
+  promises** `[record-1127]`. 8 s in, before a frame, `XMemAllocDefault` asked the
+  host heap for 30 MB and got null; the title wrote at null + 0x10 and the process
+  ended on that access violation. The Series X profile promises the title 13,824 MiB
+  (10 GiB + 3.5 GiB, `console.rs`). The machine had a commit limit of about 77 GB
+  and about 10 GB free, read by the lead after the crash, not during it.
+  - **My test run was beside it.** `cargo test --workspace` ran from 22:39:41 to
+    22:47:40, with the title started at 22:42:45. Those tests run in parallel, make
+    D3D12 devices and sections and hold commit; how much at that moment is not
+    known. The run's figures would not have been clean in any case. Since then
+    `run.ps1` refuses to start while `cargo` or `rustc` runs and holds
+    `F:\Dev\victory-data\busy.lock` for the length of a run (the lead's change,
+    reported); builds and tests here check for that file first.
+  - **The cause was one file away from where the user looks.** `crashes.log` had the
+    access violation only; the out-of-memory line was in the log. Now a null from the
+    host heap writes to `crashes.log` the request, the system's commit and whether the
+    commit limit is the reason (less free than the request and 256 MiB), with what to
+    do (`xmem.rs`, `heap_refused_message`), as the `VirtualAlloc` path already did.
+    And a run with `--execute` says at start when free commit is less than the
+    console's title memory (`budget_warning`, `run.rs`): a warning, not a refusal,
+    which does not count the layer's own memory. Tested on made-up figures, this
+    crash's among them; no run has been through either.
+  - Series S promises 7,776 MiB and is the profile of the AMD reference's table.
+
+- **The content folder was incomplete while it looked whole** (reported by the
+  agent `victory-lead` on 2026-11-27, which made the folder; not checked by the
+  writer of this file). The folder first used was a set of hard links made while the
+  download still ran. A hard link stays with the file it was made to: where the
+  downloader replaced a file instead of writing into it, the link kept the old,
+  shorter one. Against the finished download, 4 files were missing and 9 were cut
+  short, every archive still beginning with its magic. Nothing in the layer would
+  have said so: a first run would have been of an incomplete package. `game_dir` now
+  names the finished download itself. The shader archive and the executable are the
+  same bytes in both (SHA-256 compared by the lead), so the executable's figures
+  above and the shader cache stand. **The rule: a set of links made over files
+  that are still being written keeps the old files and looks healthy. Do not make
+  one; and what tells a whole copy from a stale one is a hash against the source.**
+  The first check read the archives' first bytes and the folder's size, and passed.
+
+- **A test that asks what the title cannot do**:
+  `host::refresh_tests::unchanged_ranges_are_known` (`[flake2-1127]`, above). It
+  stands askings of its own outside the submission lock, so it can meet another
+  test's submission, and it expects a write to be seen that such a meeting loses. It
+  failed once in 20 runs for that. The fault is the test's: `watch` is right for one
+  submitter, which is all the title has. Do not change `watch` to satisfy it; give
+  the test the submission lock, or the mark and a lock of the tests' own.
+
+- **The metrics scripts would have misread the first run.** Found with made-up logs
+  on 2026-11-27, before any run, and fixed in `scripts/metrics`. The log is coloured
+  even in a file (13 of 13 lines of the log of `[exe-1127]`), and with the colour
+  codes in place the adapter line and every warning went unmatched (0 of 4 warnings
+  classed, 4 of 4 with the codes stripped). And the mail called every run that could
+  be compared "worse": the check for a failed gate also matched the line every
+  comparison prints, while the failed gate's own line was not captured.
+
+## `VICTORY_PLACED_ORDER=1`: the card waits go, the frame does not follow
+
+A/B on the long sunroom path, the 14:18 build (world frames of 500+ draws, about 35 each):
+
+| run | switch | p50 ms | min | p95 | preparing | submitting thread waiting for the card |
+|---|---|---|---|---|---|---|
+| reuse3 (13:50 build) | - | 98.8 | 76.6 | 126.2 | 71 | 13.0 |
+| reuse4 | - | 103.6 | 80.9 | 126.8 | 74 | 16.5 |
+| reuse5 | - | 104.5 | 82.0 | 151.0 | 80 | 46.7 |
+| placed | on | 111.4 | 81.7 | 140.9 | 88 | 1.7 |
+| placed2 | on | 96.5 | 60.2 | 114.3 | 72 | 3.2 |
+
+The switch does what it says (the waits for flights where a copy at its place in a list
+writes what it reads, 13 to 47 ms, go to 2 or 3 ms), but the frame is the same within the
+spread of two runs alike (about 15 ms). So that wait was not what the frame stood on. Left off;
+a profile of the fast path (13-fastprof) is next.
+
+## The builder with the title held to its frame (`[bvhsync-1128]`)
+
+Neon-helper-xhigh's diagnostic: `VICTORY_BVH_BUILDER=1 VICTORY_BVH_SIZES_WAIT=1 VICTORY_SUBMIT_FRAMES=0
+VICTORY_BVH_TRACE=1`, fast sunroom path. At `06-blocks30` against `15-fastA` (no builder) the black
+speckled partition, the blocky dark sink and toilet and the dark pole are clean; the orange rectangles
+of sun on the back wall are in both (perhaps real light through the window). Memory: 109.9 pages a
+frame with no copy, 2.4 turned down (bvh3: 287.9 and 234.9), the 2,048 fault pages all used. World
+frames p50 128.5 ms (min 114.9, p95 163.2) against 101-107 without the builder: the builder and the
+wait cost about 20-25 ms. Neon is reading the trace (3,806 copies with no size known, 155 with one) to
+pick the fix that keeps the picture without holding the whole frame.
+
+## What a frame waits for: the first timeline (`[fastprof2-1128]`)
+
+5 frames at 228 s, fast sunroom path, 102.8 ms a frame (`probes	imeline-fastprof2.txt`). The
+critical path, per frame: the title's own threads 23312 and 23764 running outside our spans 25.7 and
+13.6 ms; the card running submissions 17.2 (96.9 ms in one frame, 33 in another); woken and not yet
+running 5.8; Sleep 4.5; bytes under flights' writes 3.4; a copy's refresh 2.9; a job for another
+thread 2.8; copies in the card's memory 4.7 in three parts; the lists' steps 1.7; landing 1.7. One
+frame had 50 ms of a landing thread outside our spans.
+
+So the submitting thread is not the one jam the frame lines suggested: it is about 18 ms of the path.
+The title's threads are the largest part. In the stack profile (100-220 s) thread 23312 is 29 % in the
+title's own code and the rest in `WaitForSingleObjectEx` (on title events set by other title threads)
+and `SleepEx`. Five frames are few: a 20-frame timeline (19-tl20) and a run where none of our
+threads asks for the fast cores (20-cores0, `VICTORY_FAST_CORES=0`) are queued.
+
+### 20 frames (`[tl20-1128]`): the card is the wall
+
+20 frames at 200 s, 109.6 ms a frame. The critical path per frame: the card running submissions
+60.4 ms, the card between submissions 2.8; the title's threads 7.4 + 4.0 (the 5-frame figure of ~40
+was not typical); woken and not running 4.3; ours a dozen items of 1-3 ms. The card's submissions
+cover 88 % of the time (2,205 of 2,503 ms); 57 of 376 run over 15 ms, 1,402 ms together, about three
+a frame, 70 ms a frame. On the RX 7900 XTX the card was about 41 ms busy in a 55 ms frame
+(findings.md). What runs in those three is the next question (sol-helper, question E).
+
+### `VICTORY_FAST_CORES=0` (`[cores0-1128]`): nothing
+
+World p50 110.4 ms (min 83.0, p95 153.1) against tl20's 115.0 (101.5, 186.6), within the spread of
+two runs alike. Its 20-frame timeline: 106.5 ms a frame, the card 68.2 ms of the path, the title's
+threads 8.0 + 3.2. Where our threads run does not matter while the card is the wall. Left at 2.
+
+### What the card runs (`[gputime-1128]`, `VICTORY_GPU_TIMING=1`)
+
+sol-helper's scout. Timing waits on every list (late mode off), so the frame is 242 ms and the parts
+do not overlap; read the shares, not the sum. Per frame, from sending to the signal: 100.8 ms in 315
+lists. The title's lists 90.6 ms in 230: their own commands 68.3, the rest 22.3 (barriers, what of ours
+is recorded among them, the sending; at least 36 us a list, 11.3 ms a frame, is the timing's own
+floor). Ours: preludes (refreshes of copies) 8.3 ms in 72, compares of copies on the card 1.9 ms in 12,
+steps on the card 0. By command, 65.0 ms over 1,412 kinds: dispatch 24.6 ms in 3,431, indirect 20.8
+in 5,579, mesh 15.0 in 1,067, indexed 2.9, draw 0.7. No one culprit: the largest kind is 7.8 ms (220
+mesh draws of one pipeline), then single dispatches of 3.1, 2.7, 2.6 (one indexed draw), 2.4, 1.5,
+1.2 ms, and a long tail under 1 ms.
+
+So the card's time is mostly the title's own translated shaders, a little slow everywhere, not our
+passes (about 10 ms). On the RX 7900 XTX the card was about 41 ms busy at the Series X profile; here
+the title's commands alone take about 65 ms at Series S. The translator's output on NVIDIA is the lead
+(wave64 on 32-lane waves, address arithmetic of buffers by address, bindless loads). 22-scale60
+(render scale 0.6) tells whether it is pixel work.
+
+### Render scale 0.6 (`[scale60-1128]`): no change
+
+`VICTORY_RENDER_SCALE=0.6` (patched: "the title's own upscaler's render scale" 0.6, about 36 % of the
+pixels): world p50 112.0 ms (min 100.3, p95 148.1) against 107-115. The card's time does not follow
+the pixels. What does not shrink with them: the number of commands (about 10,000 a frame) and the
+waits between them: 810 a frame for the title's barrier groups, each lowered to one wait for every
+earlier shader write (`list.rs:2193`, the groups themselves not read), and 428 around 214 bounded
+indirect commands. 23-nobarrier (`VICTORY_BARRIER_TEST=both`, timing only) measures what they cost.
+
+### Without the waits (`[nobarrier-1128]`): little change
+
+`VICTORY_BARRIER_TEST=both` (timing only: the 808 waits a frame for the title's barrier groups and those
+around bounded indirect commands left out): world p50 106.4 ms (min 85.4, p95 115.7) against 107-115.
+The waits are not what the card stands on.
+
+### Next: windows on the card (`VICTORY_CARD_WINDOWS_MB`)
+
+From the OSS study (VIctory-NVIDIA, GPL-3.0-or-later, `shadow.rs:496-518`, a default of 9 % of the
+budget, at most 1,024 MB): on an RTX 4070 SUPER the six heaviest passes took 20-42 ms each while 5.7 GB
+were read over the bus, and 0.2-0.4 ms with windows on the card (3 fps to 21-25). Ours defaults to 0
+(`shadow.rs:470-475`); our logs show 4.4 GB of windows outside buffers. Queued: 24-win1024, 25-win1024b.
+
+### Windows on the card (`[win1024-1128]`): the card lighter, a little faster
+
+`VICTORY_CARD_WINDOWS_MB=1024`: host copies in the card's memory 294 (1,722 MB) against 47 (694 MB).
+World p50 100.1 and 95.2 ms (min 82.9 and 79.3) in two runs, against 101-115 without. The card's idle
+time a frame rose from 4-17 ms to 15-30 (busy 67-81 % against 84-96 %): about 15-20 ms came off the card,
+but the submitting thread is then the wall, so the frame gained 5-15. droid-fable-expert's reading (two
+walls of the same height) holds. Next: more windows (28-win4096) and the renderer ports (27-ports), which
+take work off the submitting thread. BAR1 on this PC is 256 MiB: resizable BAR is off.
+
+### The renderer ports on NVIDIA (`[ports-1128]`): the CPU lighter, the frame twice as long
+
+`VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_GUARD=1 VICTORY_PORT_JOURNAL=1` (droid-fable-expert's
+rank 1a; measured only on AMD before). Port 1 placed the title's 185 MB heap in place. World p50 194.4 ms
+(min 115.1, p95 207.7) against 107-115; preparing 44 ms against about 75; the card 91-95 % busy. As
+droid-fable-expert warned: the heap in place is PC memory the card reads over the bus. Next: ports 2, 6
+and 7 without port 1 (29-ports267).
+
+### More windows, and ports 2, 6, 7 alone (`[win4096-1128]`, `[ports267-1128]`)
+
+- 28-win4096 (`VICTORY_CARD_WINDOWS_MB=4096 VICTORY_CARD_BUFFERS_MIN_KB=64`): closed by the user on reaching the room;
+  the window view reads 13.9 fps (world frames 69-76 ms) against 11.1-11.8 for runs with no speed switch
+  (the research assistant's reading). One run; 31-win4096b repeats it.
+- 29-ports267 (`VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_GUARD=1 VICTORY_PORT_JOURNAL=1`, no port 1): room 11.08 fps
+  (90.8 ms; world p50 91.6, preparing 68.7 against about 75); the card back at 87-93 % busy.
+- 32-combo puts the two together.
+
+### 0x1c8 with the extended decoder (`[1c8b-1128]`)
+
+The subagent's readings merged (interpolant words, flat shading, metadata word 0xc, 16 stage pairs; tests
+26 passed). Made 33, refused 24,576 at the end: 11,560 "a stage in the description's pairs past the sixth (a
+mesh stage, likely)" (pair at +0xc0: the old 'no vertex stage' kind, now named), 4,770 "a resource of a
+root type not seen", 3,982 and 2,826 register block words 0xf4 and 0x0. 342 probes in
+`probesc8-run2` with all 16 pairs, so the mesh stages' bytes are there to decode. Room 11.3 fps. Note:
+the OSS study found VIctory-NVIDIA refuses 0x1c8 altogether and still draws people at 26-30 fps, so the
+missing people may not come from 0x1c8; that is to be checked before more decoding.
+
+### win4096 three times, and the two together (`[win4096c-1128]`, `[combo-1128]`)
+
+Room readings (enough.ps1, from 'blocks', first left out). Without a speed switch: 8.98-10.53 fps
+(fastA, nobarrier, skip2, win1024, win1024b). `VICTORY_CARD_WINDOWS_MB=4096 VICTORY_CARD_BUFFERS_MIN_KB=64`:
+13.74 fps (31-win4096c, 11 readings, 11-17, +-9.7 %), 11.28 (31-win4096b, 4 readings, +-27.5 %), the window
+view of 28-win4096 13.9. Faster on average and less steady. 32-combo (the same plus ports 2, 6, 7): 14.12 fps,
+71 ms, 13.3-14.9, +-8.4 %, picture as without (the known sun blocks). A/B/A/B against a same-hour
+baseline queued (33 to 36).
+
+## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
+
+Fast sunroom path, 14:18 build, world frames of 500+ draws:
+
+| run | pools | p50 ms | min | p95 | preparing |
+|---|---|---|---|---|---|
+| fastprof (with a stack profile) | - | 101.1 | 90.0 | 121.6 | 80 |
+| fastA | - | 107.4 | 91.9 | 136.9 | 85 |
+| pools | on | device removed at the world (page fault in freed memory, `unnamed (type 34)`, 0x5e2d40000) | | | |
+| pools2 | on | 113.1 | 91.2 | 138.5 | 91 |
+
+No gain, and one of two runs lost the device (none of the baselines did; one is not proof the
+pools caused it). Left at the defaults (8, 6, 4 on this 20-thread CPU).
+
+## Placed unordered texture views "not mirrored": perhaps nothing lost
+
+From sol-helper's reading (14:45, not checked by me yet): in the `reuse3` and `bvh3` logs every
+such warning has address 0, view word 2 = 5768 (the default component mapping of a shader
+resource view, out of range as a mip for a 2D unordered view) and resource flags 0x00300000
+without the unordered-access bit: likely null or placeholder descriptors, or a misread of the
+console's layout, not proven writes. Formats BC1, BC1 sRGB, BC5, BC7, BC7 sRGB. If a live writer is
+ever shown: the RTX 5070 Ti reports `RelaxedFormatCastingSupported=1`, and
+`CreateCommittedResource3` (validation only) accepts BC1/BC4 castable to R32G32_UINT and BC5/BC7 to
+R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked until a writer is shown.
+
+## Measured and not worth it
+
+- `VICTORY_MEMORY_FAULT_PAGES=16384` with the builder `[bvh3-1128]`: 700 MB more held, slower frames, the same blocks; most faults are addresses that lead nowhere.
+
+## What is next
+
+As of 2026-11-28 12:33 NZST. Every run below needs the user's screen.
+
+1. `VICTORY_BVH_BUILDER=1` with the reuse switches, in the room of `[reuse-1128]`: do
+   the blocks of sunlight go, what does it cost, does the card hold.
+1a. The submitting thread (`[reuse-1128]`): the span refreshes `send_late` waits for,
+   and the waits for the card where title memory is read under shader writes.
+1b. The reuse run once more, as the second run of the build, before its figure is
+   quoted.
+2. `VICTORY_PIPELINE_1C8=1` with `VICTORY_PIPELINE_PROBE` set to a new folder: how many
+   of the world's 0x1c8 calls are made and why the others are refused (the log's
+   "precompiled pipelines so far"). Expect the first such run to compile while it
+   plays. Then whether the missing people and still faces come back.
+3. The renderer patches, warm now (`warm-cbv-20261128.log`), against item 1's figure.
+4. `VICTORY_LIBRARY_STATIC_SAMPLERS=0` (static-sampler pipelines not loaded from the
+   library on NVIDIA; after readmet3xt-lab's 7fa0e95): one run to see what it costs,
+   then whether colours change.
+5. The faults still seen in the world (`[unlocked-1128]`): seven compute pipelines
+   refused (E_INVALIDARG), two that crash the compiler, three that do not translate
+   (a subagent works on them in its own worktree); eleven placed unordered texture
+   views not mirrored, whose writes are lost (`descriptor/host.rs`, a shortcut on any
+   card); 108 textures by index changed after their upload unseen.
+6. Site 1: no draw has read a title slot past the 737,855 kept so far (the store's
+   `highest_title_slot`, none in every run); the title's heap is 1,245,184 views.
+7. The write-watch tests (above): it was the tests sharing one process. Left: one
+   submitter at a time among the tests, which would close the three failures that
+   remain.

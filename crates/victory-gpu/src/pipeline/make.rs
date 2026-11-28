@@ -302,7 +302,9 @@ fn lost(slot: usize) {
             .open(dir.join(super::known::WARM_BAD_FILE));
         if let Ok(mut f) = file {
             let fingerprint = super::known::fingerprint();
-            let reason = format!("ended the compiler in a run: {:?}", p.shaders);
+            // (`victory warm` tries what a run lists once more, in a process of its own:
+            // `known::BadKeys::in_a_run`.)
+            let reason = format!("{}: {:?}", super::known::IN_A_RUN, p.shaders);
             let _ = writeln!(f, "{}", super::known::format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }

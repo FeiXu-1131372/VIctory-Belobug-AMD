@@ -42,6 +42,74 @@ macro_rules! toggled {
     }};
 }
 
+/// Whether the card the host will use is an NVIDIA one (vendor `0x10de`),
+/// asked once and before the device is made
+/// (`victory_shader::emit::host::preferred_adapter_vendor`), so that the
+/// settings read early can depend on it.
+#[cfg(windows)]
+pub(crate) fn nvidia_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| victory_shader::emit::host::preferred_adapter_vendor() == Some(0x10de))
+}
+
+/// The settings that are on by default on an NVIDIA card, as (name, value).
+///
+/// Measured on an RTX 5070 Ti (docs/findings-nvidia.md, "win4096 three
+/// times, and the two together", and the A/B/A/B after it): the windows on
+/// the card and small title buffers' card copies take the shaders' reads of
+/// them off the bus (the card had 4.4 GB of them in the PC's memory, read
+/// over PCIe with resizable BAR off), and renderer ports 2, 6 and 7 lighten
+/// the submitting thread; together 8.9-10.5 fps in the room became 13-14.
+/// Port 1 is not among them: on NVIDIA it puts the title's view heap in the
+/// PC's memory, and the frame took twice as long. Untested on AMD, where
+/// none of this changes.
+#[cfg(windows)]
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 5] = [
+    ("VICTORY_CARD_WINDOWS_MB", "4096"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_PORT_DESCRIPTORS", "1"),
+    ("VICTORY_PORT_GUARD", "1"),
+    ("VICTORY_PORT_JOURNAL", "1"),
+];
+
+/// The value of the setting `name`: as set, or else, on an NVIDIA card and
+/// unless `VICTORY_NVIDIA_DEFAULTS=0`, its value in [`NVIDIA_DEFAULTS`].
+#[cfg(windows)]
+pub(crate) fn or_nvidia(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        return Some(value);
+    }
+    // Tests see what they set, whatever card the machine running them has.
+    if cfg!(test) {
+        return None;
+    }
+    let (_, value) = NVIDIA_DEFAULTS.iter().find(|(n, _)| *n == name)?;
+    nvidia_defaults().then(|| (*value).to_owned())
+}
+
+/// Whether [`NVIDIA_DEFAULTS`] apply: an NVIDIA card, and not
+/// `VICTORY_NVIDIA_DEFAULTS=0`. Said once, with what is set by hand.
+#[cfg(windows)]
+fn nvidia_defaults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_NVIDIA_DEFAULTS").is_none_or(|v| v != "0");
+        let on = asked && nvidia_card();
+        if on {
+            let by_hand: Vec<&str> =
+                NVIDIA_DEFAULTS.iter().filter(|(n, _)| std::env::var_os(n).is_some()).map(|(n, _)| *n).collect();
+            tracing::info!(
+                ?by_hand,
+                "NVIDIA card: {} on by default (VICTORY_NVIDIA_DEFAULTS=0 turns them off; what is set by hand stays)",
+                NVIDIA_DEFAULTS.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(" ")
+            );
+        } else if !asked && nvidia_card() {
+            tracing::info!("NVIDIA card: its default settings off (VICTORY_NVIDIA_DEFAULTS=0)");
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

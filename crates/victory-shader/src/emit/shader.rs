@@ -204,7 +204,8 @@ thread_local! {
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's
 /// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
-/// the translation: the shader cache keys on the switch.
+/// the translation: the shader cache keys on the switch. (A host without twins: a table's stays
+/// a constant buffer view, but with [`constants_raw_in_slot`].)
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
@@ -212,6 +213,33 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: the switch of [`constants_raw_in_slot`].
+    pub(crate) static CONSTANTS_RAW_IN_SLOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 on a host without raw twins (`VICTORY_PORT_CBV_SLOT=1` with `VICTORY_PORT_CBV=1`;
+/// off by default, and not measured: no run of a title has used it). Where [`raw_views`] is 0 a
+/// table's constant buffer has no twin to be read through, and is read as a constant buffer view
+/// of a copy, as before the port. With this it is read as raw bytes through its slot itself. The
+/// host makes a table the program declares a constant buffer in afresh for each draw, in slots it
+/// fills itself, and must then make a constant buffer's slot there a raw view of its bytes: of the
+/// title's where they are, or of the copy. Only in such tables: a slot the program picks from the
+/// heap by an index it computes is the title's, and keeps its constant buffer view. Nothing
+/// changes where the host has twins. Part of the translation: the shader cache keys on the switch.
+pub fn constants_raw_in_slot() -> bool {
+    if !constants_raw() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_IN_SLOT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV_SLOT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

@@ -279,18 +279,59 @@ pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
     }
 }
 
-/// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
+/// What a run's compiler guard gives as the reason of an entry it adds to `warm-bad.txt`
+/// (`make`), before the shaders' names.
+pub const IN_A_RUN: &str = "ended the compiler in a run";
+
+/// What starts the line `victory warm` adds for a pipeline a run listed and a process of its
+/// own then made ([`format_made_entry`]): a comment to older binaries, which keep the
+/// pipeline listed.
+const MADE: &str = "# made";
+
+/// The line that takes `key` off `warm-bad.txt` again for `fingerprint`: `victory warm`
+/// made the pipeline in a process of its own after a run had listed it.
+pub fn format_made_entry(key: &str, fingerprint: &str) -> String {
+    format!("{MADE} {key} fp={fingerprint} by victory warm, after a run listed it")
+}
+
+/// The pipelines of `warm-bad.txt` that apply to a fingerprint ([`parse_bad`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BadKeys {
+    /// Every pipeline listed: none of them is made in a run.
+    pub all: HashSet<String>,
+    /// Those of `all` that only a run listed ([`IN_A_RUN`]). The compiler crashed in the
+    /// title's process, which may be the process's doing and not the pipeline's: the two
+    /// the first runs on an NVIDIA card listed crashed on a null pointer among five
+    /// pipelines refused for want of memory within seven seconds, and both were made
+    /// without fault by a process of their own. `victory warm` tries these once more, each
+    /// in such a process, and takes off the list what it makes ([`format_made_entry`]);
+    /// one that ends its process too is listed again by `victory warm`, for good.
+    pub in_a_run: HashSet<String>,
+}
+
+/// The pipelines of `warm-bad.txt` that apply to `fingerprint`, line by line in the order
+/// they were added.
 ///
-/// Blank lines and `#` comments are ignored. Entries tagged with a
-/// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
-/// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
-/// fingerprint matches `fingerprint`, so a driver or translator update
-/// automatically retries them. Legacy or manually added bare-key lines
-/// (`<key> ...`) continue to apply regardless of fingerprint.
-pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
-    let mut keys = HashSet::new();
+/// Blank lines and `#` comments are ignored, but for the lines that take a pipeline off
+/// the list again ([`format_made_entry`]) when their fingerprint is `fingerprint`. Entries
+/// tagged with a fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
+/// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their fingerprint matches
+/// `fingerprint`, so a driver or translator update automatically retries them. Legacy or
+/// manually added bare-key lines (`<key> ...`) continue to apply regardless of fingerprint.
+pub fn parse_bad(text: &str, fingerprint: &str) -> BadKeys {
+    let mut keys = BadKeys::default();
     for line in text.lines() {
         let line = line.trim_start();
+        if let Some(made) = line.strip_prefix(MADE) {
+            let mut parts = made.split_whitespace();
+            if let (Some(key), Some(fp)) = (parts.next(), parts.next())
+                && fp.strip_prefix("fp=") == Some(fingerprint)
+            {
+                keys.all.remove(key);
+                keys.in_a_run.remove(key);
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -298,25 +339,41 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
         let Some(first) = parts.next() else {
             continue;
         };
+        let mut listed = |key: &str, reason: &str| {
+            keys.all.insert(key.to_owned());
+            if reason.trim_start().starts_with(IN_A_RUN) {
+                keys.in_a_run.insert(key.to_owned());
+            } else {
+                // (listed by `victory warm` as well: it ended a process of its own)
+                keys.in_a_run.remove(key);
+            }
+        };
         if let Some(second) = parts.next() {
             if let Some(fp) = second.strip_prefix("fp=")
                 && is_hex(fp, 16)
             {
                 if fp == fingerprint {
-                    keys.insert(first.to_owned());
+                    let reason = line.split_once(second).map_or("", |(_, after)| after);
+                    listed(first, reason);
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
                 if first == fingerprint {
-                    keys.insert(second.to_owned());
+                    listed(second, "");
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        listed(first, "");
     }
     keys
+}
+
+/// Pipeline keys from `warm-bad.txt` that apply to `fingerprint` ([`parse_bad`]): what a
+/// run leaves alone.
+pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    parse_bad(text, fingerprint).all
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -696,5 +753,39 @@ mod tests {
                 k_bad_tag,
             ])
         );
+    }
+
+    /// A pipeline a run listed is told from one `victory warm` listed, comes off the list
+    /// with the line `victory warm` adds once it made it, and is on it again if something
+    /// lists it after that. Another fingerprint's lines change nothing.
+    #[test]
+    fn what_a_run_listed_is_told_apart_and_comes_off_the_list_when_made() {
+        let fp = "0123456789abcdef";
+        let key = |c: char| c.to_string().repeat(32);
+        let (in_run, by_warm, both, made, again) = (key('a'), key('b'), key('c'), key('d'), key('e'));
+        let run = |k: &str| format_bad_entry(k, fp, &format!("{IN_A_RUN}: [compute 0123456789abcdef]"));
+        let warm = |k: &str| format_bad_entry(k, fp, "exit code: 0xc0000005");
+        let text = [
+            run(&in_run),
+            warm(&by_warm),
+            run(&both),
+            warm(&both),
+            run(&made),
+            format_made_entry(&made, fp),
+            run(&again),
+            format_made_entry(&again, fp),
+            run(&again),
+            // (not this fingerprint's: nothing comes off)
+            format_made_entry(&in_run, "ffffffffffffffff"),
+            "# made".to_owned(),
+        ]
+        .join("\n");
+        let bad = parse_bad(&text, fp);
+        assert_eq!(bad.all, HashSet::from([in_run.clone(), by_warm, both, again.clone()]));
+        assert_eq!(bad.in_a_run, HashSet::from([in_run, again]));
+        assert_eq!(parse_bad_keys(&text, fp), bad.all);
+        // (the line is a comment to a binary from before it)
+        assert!(format_made_entry(&made, fp).starts_with('#'));
+        assert_eq!(parse_bad(&text, "ffffffffffffffff"), BadKeys::default());
     }
 }

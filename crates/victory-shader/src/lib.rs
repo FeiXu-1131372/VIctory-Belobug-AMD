@@ -26,7 +26,14 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 2;
+///
+/// 3: on a host of 32-lane waves, a console wave64 compute program that kept `WaveSize(64)`
+/// (which such a card refuses) is translated for waves of 32 where a form without early-outs
+/// now gives that, and refused otherwise; one with no translation gets the form with
+/// wave-wide branches (`emit::emit`); and console lanes in a group of several host waves
+/// take their threads from a counter of the group (`VICTORY_THREAD_TICKET`). Nothing changes
+/// on a host of 64-lane waves.
+pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

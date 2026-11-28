@@ -114,6 +114,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_WAVE_GUARDS",
+            "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_FLAGS",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",
@@ -138,6 +140,13 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // And `VICTORY_PORT_CBV_SLOT=1` with it: on a host without raw twins a
+        // table's constant buffer is read as raw bytes through its slot
+        // itself (`victory_shader::emit::constants_raw_in_slot`). Only when
+        // on, as above.
+        if victory_shader::emit::constants_raw_in_slot() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV_SLOT=1");
         }
         bytes
     });

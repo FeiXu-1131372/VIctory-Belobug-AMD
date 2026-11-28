@@ -440,7 +440,8 @@ fn big_blocks() -> String {
 }
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only).
+/// additions per allocation and per release: diagnostics builds only), and
+/// its nulls told as [`crate::refused`] tells them in other builds.
 struct Counting;
 
 // SAFETY: every call goes to the system's allocator unchanged; only
@@ -452,6 +453,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+        } else {
+            crate::refused::refused(layout.size());
         }
         at
     }
@@ -462,6 +465,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+        } else {
+            crate::refused::refused(layout.size());
         }
         at
     }
@@ -481,6 +486,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+        } else {
+            crate::refused::refused(size);
         }
         moved
     }

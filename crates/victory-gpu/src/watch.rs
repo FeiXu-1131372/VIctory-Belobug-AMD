@@ -471,7 +471,7 @@ pub(crate) fn port_journal() -> bool {
     }
     // Read here: the switch of renderer port #7.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| crate::switch::or_nvidia("VICTORY_PORT_JOURNAL").is_some_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]
@@ -758,6 +758,9 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    alone_or_told("ask_ahead");
+    #[cfg(test)]
+    let _inside = standing_in_test::inside();
     ask_ahead_held(ranges, false);
 }
 
@@ -994,6 +997,7 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    alone_or_told("ask_ahead_done");
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
@@ -1005,6 +1009,148 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+    }
+}
+
+thread_local! {
+    /// This thread is inside `Host::submit`, under the submission lock
+    /// ([`in_submission`]).
+    static IN_SUBMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The uses of the standing asking outside a submission ([`alone_or_told`]).
+static OUTSIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Until dropped, this thread is the one that submits ([`in_submission`]).
+pub(crate) struct InSubmission(bool);
+
+/// `Host::submit` holds the submission lock from here on: until what this
+/// returns is dropped, this thread may stand and end the journal's one
+/// asking ([`ask_once`], [`ask_once_end`], [`ask_ahead`],
+/// [`ask_ahead_done`]).
+///
+/// The journal has one standing asking for the process, and nothing but the
+/// submission lock keeps two threads from standing and ending it at once.
+/// Two at once lose a write: one's [`ask_rest`] lets stand again, under a new
+/// number, the ranges the other ended meanwhile, and their reader is answered
+/// from the journal with the kernel not asked. The tests showed it (several
+/// of them stand askings beside the one host's submissions; `[flake2-1127]`
+/// in docs/findings-nvidia.md); the title cannot do it while every caller is
+/// under that lock. This says so when one is not.
+pub(crate) fn in_submission() -> InSubmission {
+    InSubmission(IN_SUBMISSION.replace(true))
+}
+
+impl Drop for InSubmission {
+    fn drop(&mut self) {
+        IN_SUBMISSION.set(self.0);
+    }
+}
+
+/// `what` uses the standing asking: counted, and warned of at the first,
+/// second, fourth... time, if this thread is not inside a submission
+/// ([`in_submission`]). Nothing else changes: the call goes on as before.
+fn alone_or_told(what: &'static str) {
+    if IN_SUBMISSION.get() {
+        return;
+    }
+    let n = OUTSIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(n, what, "the standing asking used outside a submission: with two threads at it a write can be lost");
+    }
+}
+
+/// Tests only. The journal's standing asking ([`ask_once`]) is one for the
+/// process, as the title has one submitting thread; the tests are many
+/// threads of one process, and every test that submits lists stands an
+/// asking of its own and ends whichever stands. Most tests bear that (they
+/// ask again, or do not look). One checks that no write is lost under an
+/// asking that stands (`port7_tests::no_write_is_lost_with_port_7`), and a
+/// submission of another test in the middle of it made it fail in 4 of 16
+/// runs of the whole crate's tests (docs/findings-nvidia.md,
+/// `[flake2-1127]`).
+///
+/// So that test holds the standing asking [`alone`], and whoever else
+/// stands or ends one ([`ask_once`], [`ask_once_end`], [`ask_ahead`]) waits
+/// for it at the door ([`inside`]). Nothing of this is compiled outside
+/// tests.
+#[cfg(test)]
+pub(crate) mod standing_in_test {
+    use std::cell::Cell;
+    use std::sync::{Condvar, Mutex};
+
+    /// Whether a test holds it alone, and how many threads are inside.
+    static GATE: (Mutex<(bool, usize)>, Condvar) = (Mutex::new((false, 0)), Condvar::new());
+
+    thread_local! {
+        /// How deep this thread is inside (`ask_once` calls `ask_once_end`).
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+        /// A thread of the test that holds it alone.
+        static OWN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn gate() -> std::sync::MutexGuard<'static, (bool, usize)> {
+        GATE.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Until dropped, this thread is standing or ending an asking.
+    pub(crate) struct Inside(bool);
+
+    /// Waits while a test holds the standing asking alone, unless this
+    /// thread is that test's ([`own`]).
+    pub(crate) fn inside() -> Inside {
+        if OWN.get() {
+            return Inside(false);
+        }
+        if DEPTH.get() == 0 {
+            let mut g = gate();
+            while g.0 {
+                g = GATE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            g.1 += 1;
+        }
+        DEPTH.set(DEPTH.get() + 1);
+        Inside(true)
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            if !self.0 {
+                return;
+            }
+            DEPTH.set(DEPTH.get() - 1);
+            if DEPTH.get() == 0 {
+                gate().1 -= 1;
+                GATE.1.notify_all();
+            }
+        }
+    }
+
+    /// Until dropped, no thread but this test's own stands or ends an asking.
+    pub(crate) struct Alone;
+
+    /// Waits for whoever is inside to be done, and for another test that
+    /// holds it alone.
+    pub(crate) fn alone() -> Alone {
+        let mut g = gate();
+        while g.0 || g.1 > 0 {
+            g = GATE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.0 = true;
+        Alone
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            gate().0 = false;
+            GATE.1.notify_all();
+        }
+    }
+
+    /// This thread is one of the test's that holds the standing asking
+    /// alone: it stands and ends askings itself.
+    pub(crate) fn own() {
+        OWN.set(true);
     }
 }
 
@@ -1039,6 +1185,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    alone_or_told("ask_once");
+    #[cfg(test)]
+    let _inside = standing_in_test::inside();
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
     // Both parts under one hold of everything: a second hold waited for the
@@ -1162,6 +1311,9 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    alone_or_told("ask_once_end");
+    #[cfg(test)]
+    let _inside = standing_in_test::inside();
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1455,7 +1607,8 @@ pub(crate) fn light() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
 }
 
-/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default; read here, and
+/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default but on an NVIDIA
+/// card, `crate::switch::NVIDIA_DEFAULTS`; read here, and
 /// A/B-able in one run with `VICTORY_AB=<s>,VICTORY_PORT_GUARD`): the guards'
 /// one lock no longer makes the title's write faults, and the refreshes'
 /// looks at view memory, wait for one another.
@@ -1501,7 +1654,7 @@ pub(crate) fn port_guard() -> bool {
     }
     // Read here: the switch of renderer port #6.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| crate::switch::or_nvidia("VICTORY_PORT_GUARD").is_some_and(|v| v.trim() == "1"))
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
@@ -4651,10 +4804,20 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
+            // While no test changes a mapping: an address freed inside such
+            // a change is left alone by the guards until the change is done,
+            // whoever was given it by then, and a view of ours there would
+            // be told as written at every asking and never guarded.
+            let no_change = title_memory_reading();
             let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            drop(no_change);
             assert_ne!(one, 0);
             assert_ne!(two, 0);
+            // As the runtime tells of it: what an earlier test left at these
+            // addresses is forgotten first.
+            title_memory_remapped(one, bytes);
+            title_memory_remapped(two, bytes);
             crate::inplace::title_memory_view(one, bytes, section as usize, 0);
             crate::inplace::title_memory_view(two, bytes, section as usize, 0);
             (section as usize, one, two)
@@ -5723,6 +5886,32 @@ mod port7_tests {
         assert_eq!(notes.hold(u64::MAX, false).range(0, usize::MAX / 2).len(), want.len());
     }
 
+    /// A use of the standing asking outside a submission is counted; inside
+    /// one it is not, and the mark goes with what `in_submission` returned.
+    #[test]
+    fn the_standing_asking_outside_a_submission_is_counted() {
+        std::thread::spawn(|| {
+            assert!(!IN_SUBMISSION.get());
+            let before = OUTSIDE.load(Relaxed);
+            alone_or_told("a test");
+            // (Other tests count too: at least this one.)
+            assert!(OUTSIDE.load(Relaxed) > before);
+            {
+                let _submitting = in_submission();
+                assert!(IN_SUBMISSION.get());
+                {
+                    // (A submission inside one, should there ever be: the
+                    // outer one's mark stays.)
+                    let _again = in_submission();
+                }
+                assert!(IN_SUBMISSION.get());
+            }
+            assert!(!IN_SUBMISSION.get());
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Noted out of order (shared noters' numbers may come in any order): a
     /// page's note, and its parts', only go up.
     #[test]
@@ -5830,6 +6019,8 @@ mod port7_tests {
     /// before asking is told of that write.
     #[test]
     fn no_write_is_lost_with_port_7() {
+        // (Other tests' submissions stand and end askings: not during this.)
+        let _alone = standing_in_test::alone();
         askers_and_a_submission(1);
         askers_and_a_submission(2);
     }
@@ -5891,6 +6082,7 @@ mod port7_tests {
             // all of it, writes more and tells `wrote`, reads everything from
             // the standing asking, ends it.
             s.spawn(move || {
+                standing_in_test::own();
                 let mut last = [0u64; HALF];
                 let mut seed = 99;
                 for round in 0..400 {
