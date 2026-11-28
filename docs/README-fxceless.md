@@ -332,6 +332,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_KEYS_FILE=<file>` | the same keys from a file, read again whenever it changes; its times count from then (`scripts\metrics\scenario.ps1` writes it) |
+| `VICTORY_RUN_LABEL=<name>` | the name shown after the figures in the window's title (`scripts\metrics\scenario.ps1` sets the scene's) |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`); a file named `shot` put in `<dir>` saves the next one and is removed |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |

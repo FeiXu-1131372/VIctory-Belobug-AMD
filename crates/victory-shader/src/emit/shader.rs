@@ -301,6 +301,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The title program's own part of it, in dwords (what follows is ours: meetings,
+    /// exchanges), for `VICTORY_LDS_BOUNDS=1`.
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -354,6 +357,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,

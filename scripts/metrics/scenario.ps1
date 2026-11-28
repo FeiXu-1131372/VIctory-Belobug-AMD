@@ -1,4 +1,4 @@
-# Runs the title through a scene with nobody at the PC: it presses keys when
+﻿# Runs the title through a scene with nobody at the PC: it presses keys when
 # what each step waits for has happened, saves pictures when asked, stops the
 # run, and puts the numbers in the metrics store (by run.ps1).
 #
@@ -166,7 +166,7 @@ $data = Join-Path $dir 'data'
 if (Test-Path -LiteralPath $Saves) { Copy-Item -LiteralPath $Saves -Destination $data -Recurse }
 else { New-Item -ItemType Directory -Force -Path $data | Out-Null }
 
-$switches = @("VICTORY_KEYS_FILE=$keysFile", "VICTORY_DATA_DIR=$data")
+$switches = @("VICTORY_KEYS_FILE=$keysFile", "VICTORY_DATA_DIR=$data", "VICTORY_RUN_LABEL=$name")
 if ($capture) { $switches += "VICTORY_CAPTURE=$shots" }
 if ($spec.switches) { foreach ($p in $spec.switches.PSObject.Properties) { $switches += "$($p.Name)=$($p.Value)" } }
 $switches += $Switch

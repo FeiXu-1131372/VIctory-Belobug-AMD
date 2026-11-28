@@ -10414,7 +10414,15 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // `VICTORY_RUN_LABEL=<name>` (a scene's label, set by `scripts\metrics\scenario.ps1`):
+        // shown after the figures, so whoever watches knows which run it is.
+        static LABEL: OnceLock<Option<String>> = OnceLock::new();
+        let label = LABEL.get_or_init(|| std::env::var("VICTORY_RUN_LABEL").ok().filter(|v| !v.trim().is_empty()));
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        if let Some(label) = label {
+            text.push_str(" | run ");
+            text.push_str(label);
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

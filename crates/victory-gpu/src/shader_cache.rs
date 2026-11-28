@@ -167,6 +167,11 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Group memory's bounds (`VICTORY_LDS_BOUNDS`), as they are for this host: on by default for
+    // a host of 32-lane waves. Only when on, so a host without them keeps its translations' key.
+    if victory_shader::emit::lds_bounds() {
+        hash.update(b"VICTORY_LDS_BOUNDS=1");
+    }
     *hash.finalize().as_bytes()
 }
 

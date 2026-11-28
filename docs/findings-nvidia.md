@@ -1154,7 +1154,9 @@ Series X, 2560x1440, DLSS Quality, release build: 26-30 fps in the opening rooms
 - switches only it has (named here without our prefix, since this tree does not read them): `HEAP_SYNC_FIRST=1`
   and `HEAP_SYNC_AT_SUBMIT=1` (the heaps' round begins earlier / at the title's submit; 2.7-5.8 ms a frame of
   waiting in their run), `SOFT_VIEWS=copies`, `EARLY_DEPTH=1`, `LEAVE_OUT=02384a60fda6f2d0,731a39171b568298`
-  (two water light programs, about 15 ms of the card on water), `PRELUDE_UPLOADS=1`, `TABLED_REREAD=1`,
+  (by foxhound's own notes, the decal heap's defragmentation and the heat-haze and in-scattering pass; corrected
+  29 Nov, this line first called them water light programs), `PRELUDE_UPLOADS=1`,
+  `TABLED_REREAD=1`,
   `QUEUE_HOST_TEXTURES=0`.
 It runs the release build; all our measurements are of `target\diag` (diagnostics counters on). Next, when the
 PC is ours: a warm release run of ours against a warm diag run; then one run with the eleven switches we
@@ -1493,7 +1495,7 @@ instead). Page faults are not ours: 4,300 a second of the system's 120,000 (run 
 Read from the shots: the edges fall on an 8-pixel grid of the 1280x720 picture, the size of the sun shadows'
 tiles; there are lit tiles inside shadow and dark ones inside sun, with the structure builder and without, and
 with every size fix above. Two programs are dropped every frame on this card in all runs, builder on or off:
-`02384a60fda6f2d0` (a water light program) and `369cbe906ea72764`, both refused as "a wave of 64 lanes on a
+`02384a60fda6f2d0` (the decal heap's defragmentation, by foxhound's naming; not a water light program) and `369cbe906ea72764`, both refused as "a wave of 64 lanes on a
 host of 32-lane waves"; four more now and then. Translating the 64-lane shadow programs offline as for a
 32-lane host (`VICTORY_HOST_WAVE=32`, `VICTORY_WAVE_WHY=1`): Denoise, ShadowRevealTiles and its first form,
 MinMaxDilate5x5, ShadowTileClassify and ShadowTileBalanceRTCost translate in their first form, not the
@@ -1776,6 +1778,92 @@ memory: the title's page pool is a reserved section, which can't be opened in pl
   the card's memory) and in GetWriteWatch, which is 74 % of the asking's samples.
 - **Page faults:** 1,000-8,000 a second in the title process during 162, about 1-2 % of a core [EST].
 
+### Hitches while the title streams (`[hitch-1129]`, opus-innovator's, 157, 167, a bench)
+
+**Where.** 157's scene (the sunroom save, Series S) has one stretch, the route's change of view, at 188-219 s after the
+log's first line in both 157 and 167. Draws fall from about 6,000 a frame to 3,000-3,600 while the title streams the
+new view in. The steady frame elsewhere doesn't show it, but players feel it.
+
+**157.200** (06:26, the default with `VICTORY_TIMELINE_CYCLES=1`, timelines at 200 s and 300 s). It caught the stretch;
+157.300 is steady.
+- **Frames:** 35-111 ms, mean 55.4, with 5 of 25 frames at 76-111 ms. 157.300: 39-56 ms, mean 48.1.
+- **The title's page-mapping calls:** `XMemMapPhysicalPages` and `CopyPageMappingsBatchX` took 26.5 ms a frame of the
+  title threads' time, against 1.2 at 300 s, but were on a processor only 1.6 ms of it. Recorded waits inside them
+  were 18 % of their time; the rest was off a processor inside system calls. One to two title threads were out of a
+  wait meanwhile, and ours were all waiting, so no thread was kept from a processor.
+- **The worst frame (110.5 ms):** the title's submitting thread waited 52 ms on its own event. Another title thread
+  was in three `CopyPageMappingsBatchX` calls (38 ms) and ended them 3 ms before that wait ended. Our submitting thread
+  meanwhile sat idle 28.7 ms for want of submissions.
+- **The submitting thread grew too:** 51.6 of 55.4 ms busy, against 46.4 of 48.1 at 300 s. The growth was refreshes
+  ahead of writes +3.2 ms, the last refreshes +0.9, asking the write watch +0.8, landed lists reset +0.7.
+
+**The bench (no title; `mapbench`, opus-innovator's, outside the repo).** It models the remap the runtime does for
+each page: a 64 KiB view of a pagefile section unmapped to a placeholder, another mapped in. 20,000 other views
+stood beside it.
+- One thread remapped 475,000 pages a second, 2 µs a page (p99 4 µs). That held with 11,000 protection changes a
+  second, 14 threads reading those views on every core, and GetWriteWatch over 256 MB 750 times a second.
+- So our guards' rate alone doesn't make a remap slow on this PC.
+- Eight threads (today's `VICTORY_MAP_THREADS`, tuned on the AMD machine) remapped only 215,000 pages a second,
+  23 µs a page (p99 270 µs). They queue on the kernel's exclusive lock.
+
+**167-mapthreads** (07:48, the 07:22 diag build of 0e1213a with the shared tree's changes, driver 32.0.16.1656,
+157's scene; `VICTORY_AB=3,VICTORY_MAP_THREADS`, `VICTORY_LOG=info,victory_gpu::frame=debug` for a line per frame,
+no timeline).
+- **The stretch (187-218 s):** with one mapping thread, 138 of 228 frames were past 70 ms (60.5 %); with eight,
+  119 of 183 (65.0 %). Phase means were 70-92 ms on both sides, against 48-53 ms just after at 3,700 draws. The
+  number of threads doesn't matter here.
+- **The whole run was slower than 157, but only in its busiest part.** From the frame lines, in 15 s bins:
+  - 75-215 s: our submitting thread worked 58-75 ms a frame, against 46-57 in 157.
+  - The same bins: faults waited 13-23 ms a frame for the guards' shared lock, against 5-12.
+  - From 225 s on, at 3,700 draws, the two runs agree (submitting 48.6 against 46.1 ms, waits 8.2 against 5.8).
+  - So something in 167's conditions cost most where the title maps and streams most. Not measured apart, the
+    candidates are:
+    - the A/B's one-thread phases and their carry-over into the next phase;
+    - the probe below, which asked the kernel for a snapshot of every thread in the system every 2 ms from launch,
+      not only while it recorded.
+  - The debug lines ran all through, including after 225 s, so they are the least likely cause.
+  - The in-run comparison stands (both sides had the same conditions), and so does keeping 8 threads. 167's
+    absolute figures don't, and neither does its stretch (70-92 ms) as a figure for the default.
+- **A thread-state probe** (`threadstates`, opus-innovator's, outside the repo) polled every thread's state and wait
+  reason during 150-260 s. It is not a sample of the stretch:
+  - From 190 to 216 s it was nearly blind: about 30 looks in 26 s, against 8-9 a second outside, with gaps of up to
+    5 s.
+  - It ran below normal priority on logical processor 19, where our 20 DirectStorage workers (one per logical
+    processor, normal priority, any processor) also run. So its few looks there come from moments when that
+    processor was free, or when the snapshot itself wasn't held up.
+  - Whatever kept it out is hidden from it, so it shows neither our submitting thread's state nor any lock waits
+    during the stretch.
+  - Outside the stretch: the submitting thread was running 82-85 % of the time, and the mapping threads were in a
+    kernel lock wait (WrPushLock) 0.4-0.9 % of the time.
+
+**What 157 shows of the stretch without those conditions** (frame lines; 157 had only its timeline switches):
+- Our submitting thread worked 43-50 ms a frame, less than at 6,000 draws before it (53-57), since the draws fell.
+- Faults waited 3-8 ms for the guards' lock.
+- 157.200's 25 frames averaged 55 ms against 48 at 300 s, with 5 spikes of 76-111 ms.
+- So in the default the stretch is mainly spikes, with a few ms more a frame around them.
+
+**What it means.**
+- **The spikes:** the title's own threads wait on a `CopyPageMappingsBatchX` that is off a processor in the kernel
+  (157.200).
+- **Not known yet:** whether the kernel holds that call up on a lock, or whether the call is kept from a processor
+  by streaming work on every core.
+- **Soft views:** foxhound's soft views for the copies (fb838e8, its switch set to `copies`; not in this tree)
+  would answer the first. The copies' views are kept in the runtime's books and the host maps nothing. Its
+  launcher credits it with "no cutscene freezes at scene cuts". It changes how a texture's bytes are read, not
+  which bytes, so it isn't a texture-picture fix.
+- **Next, one run:** 157's set-up with the streaming log (`VICTORY_DSTORAGE_LOG`). Each second it gives the title's
+  mapping calls (milliseconds in all, the longest, the wait for our lock, and each kind of system call) and every
+  streaming request's times. It needs no A/B and no probe.
+
+**Also measured, the card's in-place rules on this driver** (`inplace::probe` on the card, from a test in
+opus-innovator's worktree):
+- `OpenExistingHeapFromAddress1` opens a part of private memory, and the card reads it and writes it.
+- The write watch saw none of the 16 pages the card wrote.
+- A reserved section is refused (0x80070057).
+- The card copied 256 MB in 16.1 ms out of private memory, 12.7 out of a committed section, and 11.5 out of today's
+  shared buffer.
+- The pull `[pull-1129]` stays dropped for its correctness hazards, not for the driver.
+
 ### Release against diag (`[release-1129]`, 139, 140)
 
 The same source (3647c27), the new default, sunroom-fast: the diag profile (no LTO, 16 codegen units) 18.42 fps (139),
@@ -1807,6 +1895,35 @@ into the cell block, measure), Series S, the machine otherwise quiet; one run ea
 - **Its interface is not split from the picture:** "0 presents tagged" with the colour without the interface, so
   the title's interface goes through the generated frames [code].
 - Scripted keys (`VICTORY_KEYS_FILE`) now work in a build without diagnostics, which 166 needed.
+
+### Sun patches in 8x8 blocks: group-memory bounds (`[bounds-1129]`, 168, 169, 169c, 169d)
+
+The user, having played both forks: the main difference is that the sun's light on walls is in squares here and
+smooth on VIctory-NVIDIA. Frames grabbed from its window at the same place on the same path (the cell block's
+toilet, door and pillar), with and without DLSS: smooth, rounded patches [measured]. So not DLSS. Then, one run
+each, 165's scene, shots at every step [measured]:
+
+| Run | Switches on top of the default | The blocks at 05-blocks |
+|---|---|---|
+| 168-nohaze | `VICTORY_SKIP_PIPELINES=731a39171b568298` (the heat-haze and in-scattering pass, which VIctory-NVIDIA leaves out; skip seen in the log) | unchanged |
+| 169-foxlook | VIctory-NVIDIA's picture switches our tree has (its texture block, `AMBIENT_AIR=1.5`, the haze pass out, its sync switches) | unchanged |
+| 169c-ldsinit | `VICTORY_LDS_FIRST_INIT=1`, `VICTORY_LOOPS_WAVE=1` (its translation defaults) | unchanged |
+| 169d-ldsbounds | those two and `VICTORY_LDS_BOUNDS=1` (its group-memory bounds, ported) | the wall's staircases gone; blocks left on the toilet, the pillar's edge and a walking woman's legs |
+
+opus-innovator's offline diff of the six sun-chain programs translated by both forks for a 32-lane host
+(no card, `VICTORY_HOST_WAVE=32`) [code]: LOOPS_WAVE, LDS_FIRST_INIT and WAVE64_PORT change none of the six (which
+is why 169c could not). The one that runs and differs is the denoiser 0ea6: 64 threads, one 8x8 tile, 128 dwords
+of group memory, three of ours behind it in the same array (a wave-base counter and exchange slots). VIctory-NVIDIA
+guards 27 of its group-memory accesses (`index < 128`, else read 0 and drop the write, the console's rule); ours
+had none, so a filter tap past a tile's edge read our counter, and a write there could spoil it. With the port and
+the switch on, 0ea6 has the same 27 guards, and the trace 559d and the tile program f11c come out line for line as
+VIctory-NVIDIA's; unset, all six as before.
+
+169d ran at 19.23 fps (±1.5 %), no cost seen. `VICTORY_LDS_BOUNDS` is now on by default on hosts of 32-lane waves
+only (`=0` off, `=1` on any host); the shader cache keys on its value for the host, so translations made without
+it are not served. A host of 64-lane waves (AMD) keeps its translations; this PC cannot test AMD. The blocks left
+come from something else: next, 0ea6's lane-base preamble (VIctory-NVIDIA counts active lanes where ours takes the
+lane's number) and the passes that read the denoiser's output.
 
 ### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
 
@@ -2250,6 +2367,9 @@ R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked un
 - `VICTORY_SEND_BESIDE=1` on today's defaults `[split-1129]` (163 against 160, 145's set-up): the frame +13 ms, the
   card idle +6. The submitting thread's other stages grew +8-10 ms on a processor, more than the 2 ms of sending it
   gave up. A wider two-stage split of that thread is sized at 7.5-8.5 ms at best and was not built.
+- `VICTORY_MAP_THREADS=1` in the streaming stretch `[hitch-1129]` (167, in-run against 8): 60.5 % of the stretch's
+  frames past 70 ms against 65.0 %, with the same phase means. The default 8 stays, though one thread is faster in a
+  bench on this PC.
 
 ## What is next
 
