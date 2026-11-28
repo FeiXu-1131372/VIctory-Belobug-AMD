@@ -654,8 +654,8 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// unless a shader does declare a write to it one day.
 ///
 /// A window goes to the card while there is room under this number and
-/// while a fifth of the card's budget is free, as title buffers do
-/// (`card_for`): textures keep their room, and once they have filled the
+/// while a fifth of the card's budget is free ([`window_room_percent`]), as
+/// title buffers do (`card_for`): textures keep their room, and once they have filled the
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
@@ -695,8 +695,9 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// captured frame the lists take 26 ms of the card instead of 29, the frame 32
 /// instead of 36; filling them costs the CPU what it did.
 ///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// Windows go there while a fifth of the card's budget is free
+/// ([`window_room_percent`] says another share), as with [`window_room_for`],
+/// which this comes before.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -707,6 +708,29 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// The share of the card's budget, in percent, that the card's use may reach
+/// with a new window in the card's memory ([`window_mapped_for`],
+/// [`window_room_for`]): 80 unless `VICTORY_WINDOWS_ROOM_PERCENT` says another
+/// (50 to 97; off by default, not measured yet).
+///
+/// No room is kept for windows, and textures fill to nine tenths
+/// (`resource::room`), so on a 16 GB card every window made after the textures
+/// pass the line stays in the PC's memory: run 107 had 1,372 of its 4,548 MB
+/// of windows there, the card at 12,505 of 14,463 MB (86 %). Windows in card
+/// memory the CPU maps take no refresh copies; and in a traced frame
+/// (`[nsight2-1128]`) the largest pass, whose groups wait for each other through
+/// a coherent load, moved 18 MB over the bus. A higher line takes that room
+/// from the textures made after it, so the picture is to be checked with it.
+fn window_room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(80, |percent| percent.clamp(50, 97))
+    })
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -716,7 +740,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }
@@ -752,7 +776,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }

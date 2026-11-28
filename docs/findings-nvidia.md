@@ -1329,6 +1329,9 @@ uncommitted tree), sunroom-fast, Series S, the NVIDIA defaults on.
 Without resizable BAR, `mapped_card_buffer` gives none and the window falls back to the card window
 (`VICTORY_CARD_WINDOWS_MB`). Untested on AMD.
 
+Added to `NVIDIA_DEFAULTS` (read in `shadow.rs` `window_mapped_most` through `switch::or_nvidia`);
+`VICTORY_WINDOWS_BAR_MB=0` turns it off. 98 is the new default's first run.
+
 ### The card's barriers, measured on the card (`[bar-card-1128]`, runs 105, 106): not its wall
 
 In the Nsight trace (`[nsight-1128]`, queue 0) there are 2,075 barriers a frame (3.1 ms of the card's
@@ -1344,8 +1347,38 @@ sunroom-fast).
 
 The card is no lighter without them, so a precise translation of the groups is not worth it now.
 
-Added to `NVIDIA_DEFAULTS` (read in `shadow.rs` `window_mapped_most` through `switch::or_nvidia`);
-`VICTORY_WINDOWS_BAR_MB=0` turns it off. 98 is the new default's first run.
+### What fills the card's frame (`[nsight2-1128]`, opus-innovator's, reading only)
+
+One frame traced with GPU Trace at 23:18 on the build of 23:11 (defaults, BAR windows on, sunroom save,
+170 s in). Nsight locks the card's clocks to base, so every time here is longer than in a run. Nothing was
+demoted (12,235 of 14,482 MiB). The first trace, at 20:48, kept its counters and warp samples only for its
+first 43 ms ("sampling data was dropped due to excessive bandwidth usage"). So this one traces one frame,
+with a 5,000 kB hardware-event buffer (`tools-bc\nsight-trace2.ps1`). Its 193 counter samples (369 µs each)
+and 5.3 million warp samples cover the whole frame.
+
+- The frame spans 70.6 ms. Some action runs for 31.6 ms; for 39.1 ms nothing runs: the card waits for us,
+  as the runs say.
+- By pipeline name, the title's passes take about 26 ms (compute 15.2, mesh 7.9, vertex 1.8, other 1.2).
+  Ours take about 5.4 ms: copies 3.6 (buffers 1.97 ms in 281 regions, textures 1.58), the card compare
+  0.89, the argument clamp 0.84.
+- Over the frame: SM throughput 5.8 %, compute warps 5.7 % of the slots, VRAM bandwidth 2.3 %.
+- The largest pass, 3.66 ms, is a title compute pass of int8 dot products over raw buffers whose groups
+  wait for each other. It holds 19.8 % of the frame's warp samples, 87 % of them stalled on long
+  scoreboard, at one load: the console code's GLC load in a loop, globally coherent on the host
+  (`lower.rs` `coherent`). It reads 6.8 MB and writes 11.9 MB over PCIe, where nearly every other pass
+  moves almost nothing. So what it waits on very likely lies in the PC's memory, and each hand-off between
+  its groups crosses the bus. Nsight does not name the resource.
+- The next, 2.16 ms, is a title compute pass run indirectly. Warps fill 1.2 % of the slots, with no bus
+  traffic: a few groups in short dependent chains (stalls on wait, short scoreboard and barrier).
+- Our buffer copies run at 10 to 11 GB/s on a Gen5 x16 link, about 7 µs a region, so the cost is per
+  copy, not the bus.
+
+Windows outside buffers go to the card's memory (BAR or card windows) only while, with them, a fifth of the
+budget stays free (`shadow.rs` `window_mapped_for`, `window_room_for`), and no room is kept for them.
+Textures fill to nine tenths (`resource::room`), and title-buffer copies to 97 hundredths with room kept.
+Once textures pass 80 %, every new window stays in the PC's memory. Run 107: windows 4,548 MB, 3,176 MB
+of them BAR-mapped (cap 4,096); the card at 12,505 of 14,463 MB (86 %). A 24 GB card never reaches its
+80 % line (about 19 GB) in this title.
 
 ### Port 1 with resizable BAR (`[barport1-1128]`, 89b/89c/89d): still the card's wall
 
@@ -1434,9 +1467,16 @@ byte-checked before it is patched. The hooks note the pieces handed out in the 1
 - 108 (ours noted directly, about 10,500 writes a frame; the check split by the allocator's blocks): 432 of the
   heap's 608 blocks are the allocator's. In them, missed 0.00 in all three last lines, for the guards' first
   writes (about 147 a frame) and for the 64-byte pieces (about 61,000); late 0.3-0.9 % and 0.17-0.35 %.
-No crash in any of the three; fps 17.4, 16.7 (not judged in a check). Next: `=1`, which drops the allocator's
-blocks' guards and takes their writes from the journal, as one A/B pair (the fault book put the view heap's
-guards at 13.9 ms a frame of the title threads' waiting).
+No crash in any of the three; fps 17.4, 16.7 (not judged in a check). 109 (`-5b`) counts what `=1` would not
+tell with each `VICTORY_ALLOC_JOURNAL_KEEP`: in the allocator's blocks 217-322 changed pieces a frame with 1,
+39-53 with 2, 0.00 with 4 (the per-thread lists, written a few askings after their piece was handed out).
+
+The pair (110 `=1` with KEEP=4, 111 the default, same build): 16.15 fps against 17.0. The guards' first writes in
+the allocator's blocks fell from about 147 a frame to 0, and guard faults from about 355 to 205; but the
+journal's 46.8 askings a frame tell 5,931 4 KiB parts written (23 MB), the watch's time rose from about 10.5 to
+18-24 ms, and the submitting thread's total from 51.7 to 59.6 ms (lists 34.0 against 27.5, flights 6.0
+against 2.9). The shots match the defaults. The cost moved from the title's threads to ours: off. Next: note the
+lists' pieces exactly so KEEP can be 1, or keep a set of written blocks at note time instead of scanning.
 
 ### Where the CPU goes (`[defcpu-1128]`, opus-innovator's, 103, reading only)
 
@@ -1463,6 +1503,16 @@ leave a loop early can run on as their own wave, so a ballot or first-lane read 
 wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed it with `VICTORY_LOOPS_WAVE`
 and `VICTORY_LDS_FIRST_INIT` (its commit 64d4931), which this tree does not have. They are being ported behind
 switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
+
+### More windows in mapped card memory, and a core of its own (`[winroom-1128]`, `[lanecore-1128]`, 112, 113 against 111)
+
+Both opus-innovator's. `VICTORY_WINDOWS_ROOM_PERCENT=90` (new, default 80: the line under which windows go to
+card memory, now a switch) put 4,096 MB of windows in BAR memory (the cap) against 2,892, with fewer host
+textures alive (4,421 MB against 5,461) and no visible loss in the shots; refreshes stayed at 21.6 against 22.1 GB
+a frame, and fps 16.57 against 17.0: the windows it adds are not the ones refreshed. Off.
+`VICTORY_LANE_CORE=1` (the submitting thread alone on the last performance core, every other thread off it):
+16.33 fps against 17.0; the thread's total 53.8 against 51.7 ms, its lists 29.9 against 27.5. It is no faster
+alone, so the other half of its core is not what slows it. Off.
 
 ### Also tried today, no gain
 
