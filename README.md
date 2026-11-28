@@ -73,6 +73,25 @@ describe which lighting paths run and the remaining rendering issues.
 | `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
+
+### DLSS and frame generation (NVIDIA only; off by default; ported, not yet measured here)
+
+Ported from [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(readmet3xt-lab's DLSS and frame generation through NVIDIA Streamline). Nothing is
+loaded without these switches, nor on a card that is not NVIDIA's.
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_DLSS=1` | DLSS does the title's upscaling: the title renders through its FidelityFX path at `VICTORY_DLSS_MODE`'s scale (`dlaa`, `quality` by default, `balanced`, `performance`, `ultraperformance`) and DLSS takes each upscale. On Series S the scene is the stock size (1280x720, which the title's own FSR upscales); on Series X it is smaller than the stock title's, so frame times there are not like for like |
+| `VICTORY_FRAMEGEN=1` | DLSS Frame Generation on our present: 2 frames shown for each one rendered, or `VICTORY_FRAMEGEN_X` (2 to 6; more than 2 needs an RTX 50). It turns DLSS on too (at `dlaa` unless `VICTORY_DLSS_MODE` says otherwise), which it needs; with `VICTORY_DLSS=0` it is refused. It needs hardware-accelerated GPU scheduling and the line of submissions (`VICTORY_THIN=1`, so not `-Safe`). It adds shown frames, not rendered ones: the game responds at the rendered rate, a little later |
+| `VICTORY_STREAMLINE_DIR` | The folder of NVIDIA's signed Streamline 2.x and DLSS DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`); their signatures are checked before they load |
+| `VICTORY_DLSS_PRESET` | DLSS's preset: `default`, `e`, `f`, `j`, `k`, `l` or `m` |
+| `VICTORY_DLSS_JITTER`, `VICTORY_DLSS_MV` | `x,y` multipliers for the jitter and the motion vectors, if a picture needs a sign flipped |
+| `VICTORY_DLSS_REACTIVE=0` | The title's reactive mask is not given to DLSS |
+| `VICTORY_FRAMEGEN_HUDLESS=0` | Series X only: no copy of the frame without the interface is given to frame generation (Series S has the interface as a plane of its own) |
+| `VICTORY_STREAMLINE_LOG=<folder>` | Streamline's own verbose log in that folder |
+| `VICTORY_STREAMLINE_PRESENT=1` | With DLSS alone, our swap chain is Streamline's proxy, so it sees the presents |
+| `VICTORY_FRAMEGEN_CYCLE=<presents>` | A check with nobody at the keys: frame generation asks 2x, 4x, off and 6x in turn, every that many presents |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
 | `VICTORY_MESH_LAUNCH=1` | Indirect mesh draws read and bound their own record on the card (an amplification stage of ours), with no clamp pass and no waits of ours between draws; after fxceless's fork, where it took 10-15 ms off the usual frame (neutral on an RTX 5070 Ti, 15.12 against 15.08 fps: off; `alt` switches it every 20 s; needs the Windows SDK's `dxc.exe` at build time) |
 | `VICTORY_SEND_BESIDE=1` | A thread of its own records and sends our lists and the list for copies in the card's memory, beside the submitting thread (needs the relay); `VICTORY_SEND_BESIDE_FAST=0` keeps that thread off the fast cores. It took about 7 ms a frame off the submitting thread on an RTX 5070 Ti, but the frame did not move (the other work grew under contention for the fast cores): off |
@@ -141,6 +160,13 @@ For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
 and `performance` selects 1920×1080. All three output 3840×2160. With
 `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
+On an NVIDIA RTX card, `scripts\play.ps1 -Exe <path> -Dlss quality` has DLSS do the
+title's upscaling, and `-FrameGen 2` (2 to 6) adds DLSS Frame Generation with it
+(DLSS Quality unless `-Dlss` says otherwise). Both need NVIDIA's Streamline DLLs:
+set `VICTORY_STREAMLINE_DIR` to their folder. `-FrameGen` leaves the title less card
+memory for textures (`VICTORY_TEXTURE_ROOM_PERCENT=80`) for frame generation's own.
+Neither goes with `-Fsr4K`, and `-Safe` turns frame generation off.
+
 AMD's SDK offers FSR 4.1.2 for some cards only. Where it does not, the
 newest FSR 3.1 it offers is used in its place and the log says so; its
 picture differs from FSR 4's. Where it offers neither, the run stops
@@ -208,6 +234,10 @@ commits taken from elsewhere name the commit and its author.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+  DLSS and DLSS Frame Generation through NVIDIA Streamline, by readmet3xt-lab
+  and trustno1-coder, with Noelmo Melo and Togicx (the FidelityFX layouts from
+  DexNom's fork).
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

@@ -7,6 +7,9 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
+#[cfg(windows)]
+#[path = "upscaler_path.rs"]
+mod upscaler_path;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -58,6 +61,34 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`; NVIDIA
+    // only, off unless asked): Streamline is loaded before anything of the
+    // title or the host GPU, and fails soft; only if it offers one of them
+    // does the title render through its FidelityFX path, which DLSS takes
+    // over (`upscaler_path::prepare_upscaler`). From
+    // trustno1-coder/VIctory-NVIDIA 9300875 (readmet3xt-lab's fc8b9ca).
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        !(asked.any() && fsr.is_some()),
+        "VICTORY_FSR_4K and VICTORY_DLSS / VICTORY_FRAMEGEN both take the title's FidelityFX dispatches: ask for one"
+    );
+    asked.series_s = matches!(console, Console::SeriesS);
+    let available = victory_hle::streamline::init(&asked);
+    if asked.framegen_refused {
+        println!("frame gen      refused: VICTORY_DLSS=0, and frame generation needs DLSS upscaling");
+    }
+    let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
+    for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
+        println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    if asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}{}",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -66,7 +97,20 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // The patched image goes to a folder of its own, beside the stock one.
+    let images = match upscaler {
+        Some(mode) => match upscaler_path::prepare_upscaler(&mut prepared, mode) {
+            Ok(()) => {
+                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+            }
+            Err(e) => {
+                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        },
+        None => cfg.cache_subdir("images")?,
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
@@ -191,7 +235,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // With DLSS or frame generation, the title's imports of its FidelityFX
+    // loader go through ours (`fidelityfx_sl`); as they are otherwise.
+    let interposed = victory_hle::modules::fidelityfx_sl::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

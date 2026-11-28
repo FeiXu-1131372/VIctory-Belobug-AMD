@@ -2489,6 +2489,74 @@ ever shown: the RTX 5070 Ti reports `RelaxedFormatCastingSupported=1`, and
 `CreateCommittedResource3` (validation only) accepts BC1/BC4 castable to R32G32_UINT and BC5/BC7 to
 R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked until a writer is shown.
 
+## DLSS and frame generation, ported (`[fgport-1129]`, opus-researcher's; runs 176, 176r)
+
+From trustno1-coder/VIctory-NVIDIA as of 9300875 (readmet3xt-lab's Streamline work:
+fc8b9ca, d11233a, 4fcaebd, 1d0fa87, b8aadfa, 8a93538; trustno1-coder's 22c6be2,
+29d8dbf, df2daaf, 64d4931, c1cbdc9; Noelmo Melo's de4c8af; Togicx's 9b712a6).
+Off by default: nothing loads without `VICTORY_DLSS=1` or `VICTORY_FRAMEGEN=1`, nor
+on a card that is not NVIDIA's. AMD is untouched in behaviour, but this PC cannot
+test AMD.
+
+- **What it is for.** A smoother picture to watch and demo, not a frame-time result.
+  Frame generation shows 2 to 6 frames for each rendered one; the game still answers
+  at the rendered rate, about one rendered frame later [EST]. Frame generation is
+  made for a far higher base than ours, about 19.5 rendered frames a second
+  (166-relclean) [guess]: expect the base frame's stutter to show through and the
+  input to feel heavy.
+- **Render size.** On Series S the stock title already renders 1280x720 and
+  upscales to 1920x1080 with its own FSR (175c/175d load its upscaler too), so
+  DLSS Quality there is like for like in render size; only the upscaler differs.
+  On Series X it is not: the stock title uses its own temporal pass at another size.
+- **Series S has the interface as a plane of its own** [measured, foxhound's run
+  `victory-nvidia-20261129-074155.log`: `interface_plane=true`]: frame generation
+  is given it as the interface's colour and alpha, so the interface is not smeared.
+  The copy of the frame without the interface (`VICTORY_FRAMEGEN_HUDLESS`) is for
+  Series X only, and is not looked for on Series S here (theirs looked at each draw
+  there too).
+- **What differs from theirs.**
+  - The card is ours (`VICTORY_D3D12_ADAPTER`, else the high-performance one), not
+    Windows' first adapter, which on this PC can be the Intel UHD 770 and would make
+    Streamline say DLSS is unsupported.
+  - The upscaling is recorded through `crate::external::record`, which has the
+    title's thread wait until the list's earlier calls are translated. Theirs queues
+    it into the list's stream with no wait. Once a frame; its cost is unmeasured.
+  - The image patch for the FidelityFX path (`apps/victory/src/upscaler_path.rs`)
+    checks BLAKE3 hashes of the stock bytes, as theirs does; their 1440p output is
+    left out.
+  - Left out: AMD FSR 3 frame generation, the F1 menu, the on-picture notice, the
+    Windows 10 runtime check, the MFG Unlocker loader and `victory upscaler-check`.
+  - `VICTORY_FRAMEGEN=1` turns DLSS upscaling on too (at DLAA unless
+    `VICTORY_DLSS_MODE` says otherwise), with a line in the log saying so, and
+    `VICTORY_DLSS=0` refuses frame generation. Theirs left them apart, but gives
+    frame generation up with DLSS, and their launcher always sets both. The title
+    also stopped on a check at the start there when its own FidelityFX ran beside
+    frame generation (their issues #272, #308, #331).
+- **Cautions for a run.** `-Safe` drops `VICTORY_THIN`, which turns frame generation
+  off; `VICTORY_AB` can flip `VICTORY_ASYNC_SUBMIT` mid-run, so no frame generation
+  run with it. Shown frames above the display's refresh are wasted with our
+  `Present(0, 0)` [code].
+- **An older item found on the way.** `apps/victory/src/fsr_4k.rs` (FSR 4K, in the
+  tree before this port) checks the image against the title's stock bytes written
+  out in full (`STOCK_SDR_MODE` and the instruction arrays it compares). The port's
+  `upscaler_path.rs` keeps them as BLAKE3 hashes, as `docs/asset-policy.md` asks;
+  `fsr_4k.rs` is worth the same conversion.
+- **Run 176, cold** (the port's diag build, `-FrameGen 2` switches, Series S, `VICTORY_LIBRARY_STATIC_SAMPLERS=0`, no
+  warm). Streamline's proxy swap chain, depth and motion tagged (render 1280x720, output 1920x1080, interface plane),
+  DLSS one upscaling a frame, frame generation on at every present, 2 shown per rendered, status 0. But the second
+  place of the scene was still compiling (126 to 38 being made, 360-460 draws and 53-153 indirect dropped a frame),
+  and its shots and 12.2 fps were from there: the ponytail gone, the hair smeared, dark arms and faces, a black blob,
+  all draws and dispatches not run (opus-researcher's reading; opus-worker first took it as warm, wrongly).
+- **Run 176r, warm** (the same build and switches; the shots only once the log showed 0 being made and 0 indirect at
+  each place): 20.73 fps rendered (48.2 ms, 3 readings within 5.7 %; 6,030-6,300 draws, 295-303 dropped as usual),
+  frame generation showing twice that; the ponytail and hair right. Against 175c/175d on the main build (18.2-18.5
+  fps at about 5,960 draws), different builds and a different moment of the scene, so not a clean pair. Copying back
+  fell from about 21.5 MB a frame to 1.1 MB: DLSS takes the title's FSR dispatch and writes its output on the host,
+  so the 21 MB buffer no CPU code reads (`[readtrap-1129]`) is very likely FSR's output or history [guess]. The
+  title's bytes under flights' writes rose to about 4 ms a frame from 1.3-2.1 (opus-memory's reading of 176), not
+  yet explained.
+- **Next.** A clean pair on one build (DLSS on and off, frame generation off), if the 2-3 fps is wanted as a figure.
+
 ## Measured and not worth it
 
 - `VICTORY_MEMORY_FAULT_PAGES=16384` with the builder `[bvh3-1128]`: 700 MB more held, slower frames, the same blocks; most faults are addresses that lead nowhere.

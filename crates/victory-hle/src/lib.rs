@@ -28,6 +28,8 @@ pub use victory_gpu::console;
 pub use victory_gpu::on_allocation_refused;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
+#[cfg(windows)]
+pub use victory_gpu::streamline;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;

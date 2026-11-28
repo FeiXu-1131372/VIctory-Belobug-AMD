@@ -5,6 +5,9 @@
 # -Console      series-x (the default, 13.5 GB of title memory) or series-s (7.6 GB, 1080p,
 #               about 5 ms faster and the profile the README's table is measured on)
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
+# -Dlss         NVIDIA RTX: DLSS does the title's upscaling (dlaa, quality, balanced, performance, ultraperformance);
+#               NVIDIA's Streamline DLLs in VICTORY_STREAMLINE_DIR
+# -FrameGen     NVIDIA RTX 40/50: DLSS Frame Generation, frames shown per frame rendered (2; 3 to 6 on an RTX 50), with DLSS
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -15,6 +18,8 @@ param(
     [switch]$RayTracing,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss,
+    [ValidateRange(2, 6)][int]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -32,13 +37,27 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if (($Dlss -or $FrameGen) -and $Fsr4K) { Write-Host "-Dlss and -FrameGen do not go with -Fsr4K."; exit 1 }
+if ($Dlss -or $FrameGen) {
+    $settings.VICTORY_DLSS = '1'
+    $settings.VICTORY_DLSS_MODE = if ($Dlss) { $Dlss } else { 'quality' }
+    if (-not $env:VICTORY_STREAMLINE_DIR -and -not $More.ContainsKey('VICTORY_STREAMLINE_DIR')) {
+        Write-Host "Set VICTORY_STREAMLINE_DIR to the folder of NVIDIA's Streamline DLLs (README.md, DLSS and frame generation)."
+    }
+}
+if ($FrameGen) {
+    $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$FrameGen
+    # Frame generation's own textures: the title keeps less of the card's memory for its own.
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80'
+    if ($Safe) { Write-Host "-Safe leaves out the line of submissions (VICTORY_THIN), which frame generation needs: it stays off." }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_STREAMLINE_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

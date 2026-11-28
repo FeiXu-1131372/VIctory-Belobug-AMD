@@ -163,6 +163,12 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
 /// hardware adapters of 12_0 where the first lacks SM 6.6 this can name the
 /// first; the host says the real one when it is made.
 pub fn preferred_adapter_vendor() -> Option<u32> {
+    preferred_adapter_desc().map(|desc| desc.VendorId)
+}
+
+/// The description of the adapter [`preferred_adapter_vendor`] names (its
+/// name and LUID too), found the same way and with the same caveat.
+pub fn preferred_adapter_desc() -> Option<DXGI_ADAPTER_DESC1> {
     let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
     let requested = requested.trim();
     // SAFETY: plain adapter queries; no device is made (a null out pointer
@@ -178,7 +184,7 @@ pub fn preferred_adapter_vendor() -> Option<u32> {
                 let desc = adapter.GetDesc1().ok()?;
                 let name = String::from_utf16_lossy(&desc.Description);
                 if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0')) {
-                    return Some(desc.VendorId);
+                    return Some(desc);
                 }
             }
             return None;
@@ -194,7 +200,7 @@ pub fn preferred_adapter_vendor() -> Option<u32> {
                 && !software(&desc)
                 && could(&adapter)
             {
-                return Some(desc.VendorId);
+                return Some(desc);
             }
         }
         None

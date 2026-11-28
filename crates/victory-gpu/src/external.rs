@@ -43,6 +43,12 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// The host list recorded into (`crate::streamline` notes its upscaling
+    /// on it for the present after the list's submission).
+    pub(crate) fn host(&self) -> &crate::host::HostList {
+        self.0
+    }
 }
 
 /// The producer recorded its output on the host's command list.
