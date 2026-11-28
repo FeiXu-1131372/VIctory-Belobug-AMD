@@ -1548,6 +1548,29 @@ Three more points (opus-innovator's reading of the same files):
   9.2 ms one is 1.6 ms of guard blocks and 6.2 ms "published" with nothing recorded inside; an 8.4 ms one holds
   one VirtualProtect of 4.6 ms. So a shorter guards hold shortens the wall too, not only the title's faults.
 
+### Joining other queues' entries: an in-run A/B that misled (`[joinq-1129]`, opus-innovator's, 141-146)
+
+139: 28.7 title parts a frame went in 15.7 host submissions; joins ended at a memory wait not met (5.2 a frame,
+met later by another queue's part in the line), the end of the queue's entries 4.0, writes in the way 2.7, the
+48-list cap 2.4. `VICTORY_JOIN_QUEUES=1` (new, off): a join goes on with other queues' first entries, each queue in
+the title's order, a wait behind what meets it; `VICTORY_JOIN_LISTS` can join VICTORY_AB. In-run A/Bs: 141
+(both, stopped by the scene's 6-minute limit) JOIN_QUEUES -20.8 +-3.2 ms, JOIN_LISTS=128 -0.3 +-3.2; 144 (one bit,
+600 s) -15.5 +-2.9, with no difference in the first minute after 'blocks' and off phases at 61-89 ms after that.
+Held fixed on the same build: 142 (on) 18.87 fps against 143 (off) 18.46 right after 'blocks', host submissions 9.0
+against 16.9 a frame but the submitting thread's parts the same (50.5 against 49.5); 146 (on) against 145 (off),
+in 30 s steps after 'blocks', 51-43 against 55-41 ms, and in the late window 45.7 against 42.3. So held on it gains
+nothing here, and the in-run figures came from flipping it: off phases after an on phase ran slower than a default
+that never had it on (145 at 41-49 ms in the minutes where 144's off phases ran 61-89). Off; an in-run A/B of a switch
+that reorders the line is not to be trusted. The story also moves on its own during long runs (the guard, a
+cutscene, a crowded hall, an office), so runs are compared by stretch, not by clock.
+
+### Release against diag (`[release-1129]`, 139, 140)
+
+The same source (3647c27), the new default, sunroom-fast: the diag profile (no LTO, 16 codegen units) 18.42 fps (139),
+the release profile (thin LTO, one codegen unit), built with diagnostics so the scene can drive it, 18.12 (140). The
+same within the spread of two runs. The submitting thread's time is in system calls, the driver and waits, not in
+code the compiler could tighten; every figure measured on diag stands for the shipped build.
+
 ### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
 
 opus-researcher's spans (137, a timeline at 120 s; its profile 100-130 s overlapped it, which slows VirtualProtect, but
@@ -1565,6 +1588,32 @@ off and not measured: it can only move the same slack.
 `VICTORY_PRELUDE_AHEAD` (new, opus-innovator's, off): a list's prelude reset with the list, on whichever thread resets
 lists, so the submitting thread records it without the driver's allocator and list Reset (2.3 ms a frame in 133).
 138: -0.0 +-1.5 ms. Off.
+
+### Why joins of parts end (`[joinwhy-1129]`, 139)
+
+139 (the plain default, build 03:48 with opus-innovator's diagnostics-only count, 18.42 fps; the 57 frame lines in
+the world, `joinavg.py`): 28.7 parts of submissions a frame went to the host in 15.7 submissions, with 14 entries
+in the line when one was added. Joins ended, a frame: 5.2 at a memory wait not met, 4.0 at the end of their queue's
+entries, 2.7 at what those ahead write or give their shaders, 2.4 at the most lists (48), 1.0 at a present, 0.3 at
+a title buffer copy or a step of ours, 0.1 at a folded entry; never at the most parts (8) or at a fence. The memory
+waits were met later by flights' bottom-of-pipe writes (16.9 a frame), with no settles: the other queue's part that
+writes the value was in the line behind. Every title queue goes to the host's one queue, so a join can go on with
+that part where the line would give it next anyway. In 130's 200 s timeline (no profiler) a host submission's
+preparing is 3.0 ms on average; the walk over card copies, the asking, the sending and the lists' steps are in every
+one of them (medians 0.28, 0.14, 0.09 and 0.15 ms).
+
+`VICTORY_JOIN_QUEUES` (opus-innovator's, off; build 04:05): a join its own queue cannot take further goes on with
+the oldest first entry of another queue that can go, and back; never past a present, nor a signal alone. 141
+(`VICTORY_AB=20,VICTORY_JOIN_QUEUES,VICTORY_JOIN_LISTS`, `VICTORY_JOIN_LISTS=128`, phases 3-16, the room, the guard's
+cutscene and the crowded hall, 3,662-6,251 draws a frame; stopped by the scene's 6 minutes, no crash): the frame
+-20.8 +-3.2 ms with draws as the covariate (median -21.3 +-3.3), each cycle -12.9, -20.2, -30.1; host submissions
+16.0 to 8.0 a frame, the line thread's work 68.1 to 47.7 ms, joins going on with another queue's entries 11.7
+times a frame. In the hall the phases with it run at 47-52 ms, those without at 73-88. The lists cap at 128:
+-0.3 +-3.2, nothing. The off phases are slower than 139 (54 ms) because the scene was heavier, not because of the
+switch: their per-second lines are flat (no decay after a phase with it on), and the line's figures in them (29
+parts, 13 joined, 17 in the line) are 139's. Pictures of each set of bits (`shots-ab.py`): the same scenes, no
+flicker or stale frames seen. A host submission joined away saved some 2.5 ms of the submitting thread, not the
+0.5-0.8 the stage medians suggested [EST]. Held on against off, in the sunroom: 142 and 143.
 
 ### The 64-lane port in the game (`[w64port-1129]`, 125, 126)
 

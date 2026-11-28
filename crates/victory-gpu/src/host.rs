@@ -3408,11 +3408,48 @@ fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
     let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    // (`VICTORY_JOIN_LISTS` named in `VICTORY_AB`: its own value when on, 48
+    // when off. Run 139: joins ended 2.4 times a frame at 48 lists.)
+    #[cfg(feature = "diagnostics")]
+    let lists = if crate::ab::pick("VICTORY_JOIN_LISTS") == Some(false) { 48 } else { lists };
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
     (parts, lists)
+}
+
+/// `VICTORY_JOIN_QUEUES=1`: a join of parts ([`joins`]) that its own queue
+/// cannot take further goes on with the first entry of another queue in the
+/// line, the oldest that can go with it, and what follows that one
+/// (`crate::queue::behind`). Every queue of the title goes to the host's one
+/// queue, so the parts reach the card in an order the line could give them
+/// anyway (each queue's in the title's order, a wait behind what meets it);
+/// what is saved is a host submission's own preparing, paid once for the
+/// join. Run 139, the plain default in the sunroom: 28.7 parts a frame in
+/// 15.7 host submissions; joins ended 5.2 times a frame at a memory wait not
+/// met and 4.0 at the end of their queue's entries, with 14 entries in the
+/// line, and the waits were met by flights' bottom-of-pipe writes (16.9 a
+/// frame, no settles): the other queue's part that writes the value was in
+/// the line behind. A present, and anything behind one, is not taken along.
+/// Off until measured; `VICTORY_AB` can turn it on and off. (The path is
+/// shared; measured on NVIDIA only.)
+pub(crate) fn join_queues() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_JOIN_QUEUES")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_JOIN_QUEUES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("joins of parts go on with other queues' entries (VICTORY_JOIN_QUEUES)");
+        }
+        on
+    })
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -4034,6 +4071,11 @@ fn late_line(frames: f64) {
             ms(6),
             ms(4),
             u[8],
+        );
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(
+            "of those, the costliest copies per frame: {}",
+            crate::shadow::under_by_copy_line(frames)
         );
     }
 }
@@ -6271,18 +6313,29 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        #[cfg(feature = "diagnostics")]
+        let steps_split = Split::begin();
+        #[cfg(feature = "diagnostics")]
+        STEPS_SPLIT[5].fetch_add(air.len() as u64, Ordering::Relaxed);
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        #[cfg(feature = "diagnostics")]
+        steps_split.part_into(&STEPS_SPLIT, 0);
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            #[cfg(feature = "diagnostics")]
+            steps_split.part_into(&STEPS_SPLIT, 1);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            let prelude = list.prelude(&uploads);
+            #[cfg(feature = "diagnostics")]
+            steps_split.part_into(&STEPS_SPLIT, 2);
+            if let Some(prelude) = prelude {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6298,9 +6351,13 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.fill();
+        #[cfg(feature = "diagnostics")]
+        steps_split.part_into(&STEPS_SPLIT, 3);
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        #[cfg(feature = "diagnostics")]
+        steps_split.part_into(&STEPS_SPLIT, 4);
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -8318,6 +8375,12 @@ impl Split {
         self.0.get().elapsed().as_nanos() as u64
     }
 
+    /// As [`Split::part`], into `into` (the lists' steps: [`STEPS_SPLIT`]).
+    fn part_into(&self, into: &[std::sync::atomic::AtomicU64], i: usize) {
+        let now = std::time::Instant::now();
+        into[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
@@ -8325,9 +8388,34 @@ impl Split {
     }
 }
 
+/// Diagnostics: "the lists' steps" of [`split_line`] in parts, ns since the
+/// last frame-rate line: 0 the refreshes in front (`Batch::refresh_front`,
+/// their planning and the refreshes), 1 the lists' own steps
+/// (`HostList::run_deferred`, with the flushes they make), 2 the lists'
+/// preludes, 3 the fills of upload memory, 4 the last flush; then 5 the
+/// ranges flights in the air may write, summed over submissions. Run 144:
+/// with `VICTORY_JOIN_QUEUES` off, the part of the lists' steps that is
+/// neither refreshes nor copies and fills went from 6 to 20-38 ms a frame
+/// late in the run, and not with it on; these say where.
+#[cfg(feature = "diagnostics")]
+static STEPS_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    {
+        let n: Vec<f64> = STEPS_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "the lists' steps per frame, the submitting thread: {:.1} ms refreshes in front, {:.1} the lists' own steps, \
+             {:.1} their preludes, {:.1} fills, {:.1} the last flush; {:.0} ranges flights in the air may write, over the submissions",
+            n[0] / 1e6,
+            n[1] / 1e6,
+            n[2] / 1e6,
+            n[3] / 1e6,
+            n[4] / 1e6,
+            n[5]
+        );
+    }
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();

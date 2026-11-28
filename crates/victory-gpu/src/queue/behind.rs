@@ -89,6 +89,11 @@ pub(super) trait Work: Send {
     {
         Err(next)
     }
+    /// Whether a join that its queue cannot take further goes on with the
+    /// first entry of another queue ([`Lane::step`]).
+    fn across() -> bool {
+        false
+    }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
     /// Renderer port #7 (`crate::port_journal`, from renderer patch #4): a mark taken when an entry is
@@ -131,6 +136,9 @@ struct State<W> {
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
     running: Option<usize>,
+    /// Other queues whose entries were taken along with it ([`Work::across`]):
+    /// what they are given stays behind it too.
+    also: Vec<usize>,
     /// Earliest entry number currently popped/running on `victory-submit`
     /// that may ask for structure sizes (or is being unfolded).
     running_sizes: Option<u64>,
@@ -176,6 +184,7 @@ impl<W: Work> Lane<W> {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
+                also: Vec::new(),
                 running_sizes: None,
                 asked: 0,
                 served: 0,
@@ -222,7 +231,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running == Some(queue) || state.also.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -400,6 +409,26 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// [`Work::across`]: the place of the oldest first entry of a queue not in
+    /// `tried` that a join may take: before `limit` and before any present,
+    /// and a submission or a wait (a signal of its own goes in its turn).
+    fn head_across(state: &State<W>, limit: u64, tried: &[usize]) -> Option<usize> {
+        let mut seen: Vec<usize> = Vec::new();
+        for (at, e) in state.items.iter().enumerate() {
+            if e.number >= limit || e.what.shows() {
+                return None;
+            }
+            if seen.contains(&e.queue) {
+                continue;
+            }
+            seen.push(e.queue);
+            if !tried.contains(&e.queue) && (e.what.runs() || e.what.ask().is_some()) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
@@ -477,11 +506,29 @@ impl<W: Work> Lane<W> {
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // takes anything out, and what comes in goes to the end.) With
+        // [`Work::across`], once its queue has nothing more that can go: the
+        // oldest first entry of another queue that can, and what follows
+        // that one; a queue whose first entry could not go is tried again
+        // once something more was taken.
+        let across = W::across();
+        let mut chain = entry.queue;
+        let mut queues = vec![entry.queue];
+        let mut tried: Vec<usize> = Vec::new();
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
+                let mut at = if tried.contains(&chain) {
+                    None
+                } else {
+                    state.items.iter().position(|e| e.queue == chain && e.number < limit)
+                };
+                if at.is_none() && across {
+                    if !tried.contains(&chain) {
+                        tried.push(chain);
+                    }
+                    at = Self::head_across(&state, limit, &tried);
+                }
                 at.and_then(|at| {
                     let item = state.items.remove(at)?;
                     let next_sizes = item.what.folded() || item.what.asks_sizes() != Some(false);
@@ -505,10 +552,15 @@ impl<W: Work> Lane<W> {
                     state.running_sizes = sizes_num;
                     continue;
                 }
+                let queue = next.queue;
                 state.items.insert(at, next);
                 state.running_sizes = sizes_num;
                 #[cfg(feature = "diagnostics")]
                 not_joined(WHY_FOLDED);
+                if across {
+                    tried.push(queue);
+                    continue;
+                }
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -524,17 +576,34 @@ impl<W: Work> Lane<W> {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
+                    if queue != chain {
+                        #[cfg(feature = "diagnostics")]
+                        ACROSS.fetch_add(1, Relaxed);
+                        chain = queue;
+                    }
+                    if !queues.contains(&queue) {
+                        queues.push(queue);
+                        self.lock().also.push(queue);
+                    }
+                    tried.clear();
                 }
                 Err(what) => {
                     let mut state = self.lock();
                     state.items.insert(at, Entry { number, queue, what, mark: theirs });
                     state.running_sizes = sizes_num;
+                    if across {
+                        tried.push(queue);
+                        continue;
+                    }
                     break;
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            let floor = {
+                let state = self.lock();
+                queues.iter().map(|&q| state.floor(q)).max().unwrap_or(0)
+            };
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
@@ -542,6 +611,7 @@ impl<W: Work> Lane<W> {
         {
             let mut state = self.lock();
             state.running = None;
+            state.also.clear();
             state.running_sizes = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
@@ -686,6 +756,10 @@ impl Work for Job {
         if crate::memory::sizes_trap() && crate::watch::size_trap_armed() {
             crate::host::notify_sizes_worker();
         }
+    }
+
+    fn across() -> bool {
+        crate::host::join_queues()
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -900,7 +974,13 @@ const WHY_PRESENT: usize = 8;
 #[cfg(feature = "diagnostics")]
 pub(crate) const WHY_OTHER: usize = 9;
 
-/// Counts a join ended for `why` ([`WHY`]).
+/// Diagnostics: the times a join went on with another queue's entries
+/// (`VICTORY_JOIN_QUEUES`).
+#[cfg(feature = "diagnostics")]
+static ACROSS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a join ended for `why` ([`WHY`]); with `VICTORY_JOIN_QUEUES`, each
+/// queue's first entry tried that could not go counts too.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn not_joined(why: usize) {
     WHY[why].fetch_add(1, Relaxed);
@@ -1218,7 +1298,8 @@ pub(super) fn line(frames: f64) {
             "joins of parts ended, per frame (VICTORY_JOIN_PARTS): {:.1} at the end of their queue's entries in the line, \
              {:.1} at a folded entry still waiting, {:.1} at the most parts, {:.1} at the most lists, {:.1} at a title buffer \
              copy or a step of ours, {:.1} at what those ahead write or give their shaders, {:.1} at a memory wait not met, \
-             {:.1} at a fence wait not met, {:.1} at a present, {:.1} at something else",
+             {:.1} at a fence wait not met, {:.1} at a present, {:.1} at something else; {:.1} times they went on \
+             with another queue's entries (VICTORY_JOIN_QUEUES)",
             w[WHY_END],
             w[WHY_FOLDED],
             w[WHY_PARTS],
@@ -1228,7 +1309,8 @@ pub(super) fn line(frames: f64) {
             w[WHY_VALUE],
             w[WHY_FENCE],
             w[WHY_PRESENT],
-            w[WHY_OTHER]
+            w[WHY_OTHER],
+            ACROSS.swap(0, Relaxed) as f64 / frames
         );
     }
 }
@@ -1319,6 +1401,9 @@ mod tests {
                 }
             }
         }
+        fn across() -> bool {
+            ACROSS_HERE.get()
+        }
         fn mark_now() -> u64 {
             NOW.get()
         }
@@ -1340,6 +1425,8 @@ mod tests {
         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// What [`Work::across`] gives in a test.
+        static ACROSS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1400,6 +1487,44 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// `VICTORY_JOIN_QUEUES`: a join that its queue cannot take further goes
+    /// on with the first entry of another queue and back, each queue in its
+    /// order, a wait behind what meets it; never past a present, nor with a
+    /// signal alone. Without it, each queue's parts go on their own.
+    #[test]
+    fn a_join_goes_on_with_other_queues_first_entries() {
+        for across in [false, true] {
+            ACROSS_HERE.set(across);
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+            let f = fence();
+            // Queue 1 stands at what queue 2 signals behind its part.
+            lane.push(1, [part("a"), T::Wait(f, 1), part("c")]);
+            lane.push(2, [part("b"), T::Signal(f, 1, log.clone())]);
+            look(&lane);
+            let want: &[&str] = if across { &["a+b+c"] } else { &["a", "b", "c"] };
+            assert_eq!(*log.lock().unwrap(), want, "across {across}");
+            log.lock().unwrap().clear();
+            // A present, and what is behind it, goes in its turn.
+            lane.push(1, [part("d")]);
+            lane.push(3, [T::Present("p", log.clone())]);
+            lane.push(2, [part("e")]);
+            look(&lane);
+            assert_eq!(*log.lock().unwrap(), ["d", "p", "e"], "across {across}");
+            log.lock().unwrap().clear();
+            // A signal alone of another queue is not taken along.
+            let g = fence();
+            lane.push(1, [part("h")]);
+            lane.push(2, [T::Signal(g, 1, log.clone())]);
+            look(&lane);
+            assert_eq!(*log.lock().unwrap(), ["h", "signal 1"], "across {across}");
+            assert!(lane.lock().also.is_empty());
+            MARKS.take();
+        }
+        ACROSS_HERE.set(false);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

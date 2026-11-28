@@ -2535,6 +2535,55 @@ pub(crate) fn under_stats() -> [u64; 10] {
     std::array::from_fn(|i| UNDER_NS[i].swap(0, Ordering::Relaxed))
 }
 
+/// Diagnostics: [`Shadow::merge_under_writes`] per copy (its start and
+/// length), since the last frame-rate line: calls, nanoseconds, stale pages,
+/// changed runs. Run 141 in the hall: 26,765 runs a frame with 16 host
+/// submissions, 11,312 with 8; these say which copies they are in (the
+/// title's 174 MB heap under the skinning passes' declared writes, or
+/// another).
+#[cfg(feature = "diagnostics")]
+static UNDER_BY_COPY: Mutex<Vec<((u64, u64), [u64; 4])>> = Mutex::new(Vec::new());
+
+/// Counts a call into [`UNDER_BY_COPY`] (at most 64 copies are told apart).
+#[cfg(feature = "diagnostics")]
+fn under_by_copy(copy: (u64, u64), ns: u64, pages: u64, runs: u64) {
+    let mut by = UNDER_BY_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match by.iter().position(|(c, _)| *c == copy) {
+        Some(at) => at,
+        None if by.len() < 64 => {
+            by.push((copy, [0; 4]));
+            by.len() - 1
+        }
+        None => return,
+    };
+    let n = &mut by[at].1;
+    n[0] += 1;
+    n[1] += ns;
+    n[2] += pages;
+    n[3] += runs;
+}
+
+/// [`UNDER_BY_COPY`]'s three costliest copies, per frame, taken (for the
+/// frame-rate line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn under_by_copy_line(frames: f64) -> String {
+    let mut by = std::mem::take(&mut *UNDER_BY_COPY.lock().unwrap_or_else(|e| e.into_inner()));
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(n[1]));
+    by.iter()
+        .take(3)
+        .map(|((start, len), n)| {
+            format!(
+                "{start:#x}+{len:#x}: {:.1} calls {:.2} ms {:.0} pages {:.0} runs",
+                n[0] as f64 / frames,
+                n[1] as f64 / 1e6 / frames,
+                n[2] as f64 / frames,
+                n[3] as f64 / frames
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// [`MERGED`], taken.
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
@@ -4387,6 +4436,26 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let (began, pages, runs) = (std::time::Instant::now(), UNDER_NS[8].load(Ordering::Relaxed), MERGED[1].load(Ordering::Relaxed));
+        let settle = self.merge_under_writes_here(address, len, runs_left);
+        // (The counters are taken by the frame-rate line meanwhile at times:
+        // then what is there now.)
+        #[cfg(feature = "diagnostics")]
+        {
+            let since = |was: u64, now: u64| now.checked_sub(was).unwrap_or(now);
+            under_by_copy(
+                (self.start, self.len),
+                began.elapsed().as_nanos() as u64,
+                since(pages, UNDER_NS[8].load(Ordering::Relaxed)),
+                since(runs, MERGED[1].load(Ordering::Relaxed)),
+            );
+        }
+        settle
+    }
+
+    /// [`Shadow::merge_under_writes`] itself.
+    fn merge_under_writes_here(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
