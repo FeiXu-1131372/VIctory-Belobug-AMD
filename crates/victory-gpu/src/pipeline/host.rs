@@ -425,7 +425,8 @@ struct Recipe {
     g: GraphicsState,
     describe: String,
     depth_bounds: bool,
-    samplers: bool,
+    /// Made, not loaded from or kept in the library (`library::library_keeps`).
+    skip_library: bool,
     shaders: String,
 }
 
@@ -437,7 +438,7 @@ impl Launch {
             .get_or_init(|| {
                 let r = &self.recipe;
                 let host = host()?;
-                let _samplers = super::library::with_static_samplers(r.samplers);
+                let _samplers = super::library::skipping_library(r.skip_library);
                 let code = |s: &Arc<Shader>| {
                     s.translated().map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
                         pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -690,8 +691,11 @@ impl HostPipeline {
         };
         // Not from the library on NVIDIA if it has static samplers (their
         // places in the driver's table differ between runs:
-        // `library::with_static_samplers`, after readmet3xt-lab's 7fa0e95).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // `library::library_keeps`, after readmet3xt-lab's 7fa0e95), unless
+        // their root signature was on the static-sampler list when this
+        // process started (`VICTORY_SAMPLER_PRELUDE`, `super::places`).
+        let keep = super::library::library_keeps(&root_blob, !samplers.is_empty());
+        let _samplers = super::library::skipping_library(!keep);
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -809,7 +813,7 @@ impl HostPipeline {
                                 },
                                 describe: state.clone(),
                                 depth_bounds,
-                                samplers: !samplers.is_empty(),
+                                skip_library: !keep,
                                 shaders: format!("{shaders:?}"),
                             },
                         });
@@ -1252,6 +1256,12 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    // The static-sampler list's root signatures first, once a process and
+    // before any other with static samplers (`VICTORY_SAMPLER_PRELUDE`,
+    // `super::places`): this is the only maker of such root signatures.
+    if !samplers.is_empty() {
+        super::library::place_static_samplers(device);
+    }
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {

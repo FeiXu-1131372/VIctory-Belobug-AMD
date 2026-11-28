@@ -387,6 +387,12 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    // The static-sampler list's places (`VICTORY_SAMPLER_PRELUDE`,
+    // `super::places`): the driver's cache keeps a pipeline under the places
+    // it was made with, so one made here with this process's own places is
+    // no use to a run that places them as the list does (175a/175b: every
+    // static-sampler pipeline compiled cold in play after a warm without it).
+    super::places::use_list_folder(dir.to_path_buf());
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };

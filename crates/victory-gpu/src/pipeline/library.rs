@@ -255,16 +255,21 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether the pipeline this thread makes has static samplers
-    /// ([`with_static_samplers`]).
+    /// Whether the pipeline this thread makes skips the library
+    /// ([`skipping_library`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The pipelines this thread makes while the guard lives have static
-/// samplers (`samplers`): on an NVIDIA card with
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=0` they are made, never loaded from or
-/// stored in the library. Off by default until a run measures it: the first
-/// run with it compiles every such pipeline the title asks for.
+/// Whether a pipeline with the root signature `root` (serialised; with
+/// static samplers if `samplers`) may be loaded from and stored in the
+/// library. One without static samplers always may.
+/// - With `VICTORY_SAMPLER_PRELUDE=1` on NVIDIA (`super::places`): if its
+///   root signature was on the static-sampler list when the process started,
+///   its places are the same as in the process that stored it.
+/// - Otherwise, on an NVIDIA card with `VICTORY_LIBRARY_STATIC_SAMPLERS=0`,
+///   it is made, never loaded from or stored in the library. Off by default:
+///   the first run with it compiles every such pipeline the title asks for,
+///   and on this card every run made 770+ of them in play (173b, 173d).
 ///
 /// Ported from readmet3xt-lab's fork (github trustno1-coder/VIctory-NVIDIA,
 /// commit 7fa0e95, 2026-11-26), where it is measured on an RTX 4070 SUPER;
@@ -279,22 +284,42 @@ thread_local! {
 /// process, filtered. In the title the colour-grading composite so loaded
 /// gave posterized light with green and magenta fringes. Any loaded pipeline
 /// with static samplers may read through another's: other filters, address
-/// modes, levels and comparisons. Not measured on this card. The cost: such
+/// modes, levels and comparisons. On this card, loaded so they drew the
+/// sun's shadow patches in 8x8 blocks and the window scene's hair flat
+/// orange (171 against 173c and 173d, `[statsamp-1129]`). The cost: such
 /// pipelines are compiled every run, from the driver's own cache on disk.
 /// AMD keeps the library for them, as before (not known to be affected).
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept() && nvidia()))
+pub(crate) fn library_keeps(root: &[u8], samplers: bool) -> bool {
+    if !samplers {
+        return true;
+    }
+    if let Some(places) = super::places::places() {
+        return places.keeps(root);
+    }
+    static_samplers_kept() || !nvidia()
 }
 
-/// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
+/// While the guard lives, the pipelines this thread makes skip the library
+/// if `skip` ([`library_keeps`] said no); the setting before it comes back
+/// when it is dropped.
+pub(crate) fn skipping_library(skip: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(skip))
+}
+
+/// See [`skipping_library`].
 pub(crate) struct StaticSamplers(bool);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
     }
+}
+
+/// Makes the static-sampler list's root signatures first, once a process
+/// (`super::places::prelude`); before any other root signature with static
+/// samplers is made.
+pub(super) fn place_static_samplers(device: &ID3D12Device) {
+    let _ = super::places::prelude(device, DIR.get().map(PathBuf::as_path));
 }
 
 /// Whether pipelines with static samplers are loaded from and stored in the
@@ -511,7 +536,19 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let dir = DIR.get().map(PathBuf::as_path);
+            let places = super::places::prelude(&device, dir);
+            let mut blob = dir.map_or(Blob::None, Blob::of);
+            // A library saved with another static-sampler list, or by a run
+            // without one, holds other places (`super::places`): an empty
+            // one instead, once.
+            if let (Some(places), Some(dir)) = (places, dir)
+                && !matches!(blob, Blob::None)
+                && !places.made_with(dir)
+            {
+                tracing::info!("host pipeline library saved with other static-sampler places (VICTORY_SAMPLER_PRELUDE): starting an empty one");
+                blob = Blob::None;
+            }
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -694,6 +731,19 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
+        // Which static-sampler places the library was saved with
+        // (`super::places`): this run's list, or none (a run without it
+        // keeps them at whatever places it gave them).
+        let mark = dir.join(super::places::EPOCH_FILE);
+        let marked = match super::places::places() {
+            Some(places) => write_atomically(&mark, &places.epoch_bytes()),
+            None => std::fs::remove_file(&mark).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        };
+        if let Err(e) = marked {
+            tracing::warn!(error = %e, "host pipeline library's static-sampler mark not written: the next run with VICTORY_SAMPLER_PRELUDE starts an empty one");
+        }
+    }
+    if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -718,6 +768,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            new_static_sampler_roots = super::places::added(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -875,7 +926,7 @@ mod tests {
         assert!(made.is_err());
         assert!(!looked.get(), "the library was asked");
         {
-            let _off = with_static_samplers(false);
+            let _off = skipping_library(false);
             assert!(!STATIC_SAMPLERS.get());
         }
         assert!(STATIC_SAMPLERS.get(), "the guard gave the setting back");

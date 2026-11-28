@@ -2036,6 +2036,39 @@ samplers, and kept for the process's life; a pipeline whose sampler is new to th
 start) made and not stored, the state appended, so the warm's parallel processes stay right; the library's check
 holds the list's length and the hash of its entries, so today's library, stored in mixed orders, is replaced once.
 
+### The sun fix kept in the library: the sampler prelude (`[prelude-1129]`, opus-innovator's, 175a-175d and two probes)
+
+`VICTORY_SAMPLER_PRELUDE` (opus-innovator's design, opus-worker's warm fix): the whole serialized root signatures
+of every run, in first-made order, in an append-only list beside the library (`static-sampler-places.bin`, under a
+file lock); each run makes them in that order before any other root signature with static samplers; a pipeline
+whose root signature was not on the list at the process's start is made and not stored; the library is used only
+with a matching epoch mark. Warm's workers make the list too (`known::make`).
+
+- **175a/175b:** cold (13 fps, 766 being made): warm's workers did not use the list (fixed), and 174 had run
+  between.
+- **Warm twice with the prelude** (build 20261129-1059): 453 s then 382 s (median 61 then 11 ms, p90 2.3 then
+  1.3 s). A fixed set of 334 pipelines compiled cold in both passes (995 against 1,038 s in all), so warm did not
+  converge.
+- **Probe 1** (opus-innovator, no game; one warm worker, 6 of the 334 plus 4 fast, four times): with the
+  prelude, the second pass came from the driver's cache (33-37 ms against 2.5-3.9 s); so did off then off. In one
+  process the list's places are stable and cached.
+- **Probe 2:** alone, cached; while another process (without the prelude) made static-sampler pipelines, 1 of 5
+  compiled cold (2.89 s); after it ended, cached again (32 ms). So a process making static samplers beside ours
+  makes ours miss the driver's cache. Either the driver's places are shared across processes, or its cache misses
+  while another process writes it; 1 of 5 fits both [unverified which]. Warm's four workers side by side cannot
+  fill these entries. Warm keeps no library, so this costs compile time, never a wrong picture.
+- **175c, the storing run** (one process, at the window until the log showed 0 being made): about 11 minutes,
+  then 18.5 fps.
+- **175d, the check:** 3,154 pipelines loaded from the library, 20 made, 0 being made; 18.23 fps (54.9 ms,
+  within 1.6 %); the picture as 173d's at the window and in the room (no 8x8 sun blocks, the hair right;
+  `probes\watch-shots\compare-prelude4-*.png`: 171, 173d, 175d).
+
+So it is now on by default on NVIDIA (`=0` off). After a new translation the first game run makes these pipelines
+(about 10 minutes at the window) and stores them; warm does not help for them. A risk, if the places are shared
+across processes [unverified]: another program making static samplers on the card while the game starts could
+shift the game's places, and a pipeline loaded from the library would then sample through the wrong samplers
+(the blocks again). Later: warm should make static-sampler pipelines in one process.
+
 ### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
 
 opus-researcher's spans (137, a timeline at 120 s; its profile 100-130 s overlapped it, which slows VirtualProtect, but

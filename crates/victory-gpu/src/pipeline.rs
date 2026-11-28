@@ -772,6 +772,8 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+mod places;
+#[cfg(windows)]
 mod precompiled;
 #[cfg(windows)]
 pub(crate) use precompiled::create as create_precompiled;
