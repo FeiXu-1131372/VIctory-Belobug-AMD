@@ -60,6 +60,8 @@ mod launch;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+pub mod port_alloc;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;

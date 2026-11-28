@@ -1329,6 +1329,21 @@ uncommitted tree), sunroom-fast, Series S, the NVIDIA defaults on.
 Without resizable BAR, `mapped_card_buffer` gives none and the window falls back to the card window
 (`VICTORY_CARD_WINDOWS_MB`). Untested on AMD.
 
+### The card's barriers, measured on the card (`[bar-card-1128]`, runs 105, 106): not its wall
+
+In the Nsight trace (`[nsight-1128]`, queue 0) there are 2,075 barriers a frame (3.1 ms of the card's
+time), and 1,033 of the gaps between actions hold one (4.9 ms a frame). The title's barrier groups are each
+lowered to one wait for every earlier shader write. `[nobarrier-1128]` had judged those waits by the
+frame's p50 when the submitting thread was the wall. Here they are judged by the card's own time a frame:
+the frame less the time nothing of ours was queued, means over the measuring window (build of 23:00,
+sunroom-fast).
+
+- Without the waits (`VICTORY_BARRIER_TEST=both`, timing only, run 105): 30.4 ms (62.9 - 32.5).
+- Barrier calls joined (`VICTORY_JOIN_BARRIERS=1`, run 106): 27.7 ms (56.2 - 28.5).
+- Defaults: 27.6, 29.8 and 29.6 ms (runs 98, 101, 103).
+
+The card is no lighter without them, so a precise translation of the groups is not worth it now.
+
 Added to `NVIDIA_DEFAULTS` (read in `shadow.rs` `window_mapped_most` through `switch::or_nvidia`);
 `VICTORY_WINDOWS_BAR_MB=0` turns it off. 98 is the new default's first run.
 
@@ -1397,6 +1412,57 @@ the switch does not touch rose too, so it reads as a heavier stretch of the scen
 30,000 ranges a frame in every run). The repeat on the build with BAR windows by default (98/99): 18.05 fps
 with the switch against 18.97 (98 is the new default: 2,644 MB of windows in card memory the CPU maps). Two pairs
 against it: off. opus-innovator's next is a cheaper variant (a plain load before the swap, lists per thread).
+
+### Touched copies, second form (`[touched2-1128]`, 101/102): off
+
+opus-innovator's cheaper variant (an atomic bitset of touched copies instead of a list) on the build with BAR
+windows: 18.28 fps with it against 18.75 without. A third pair against: `VICTORY_CARD_TOUCHED=1` (now the bitset form)
+stays off.
+
+### The frame allocator journal (`[allocj-1128]`, opus-researcher's, 100, 104, 108): the check passes where it would act
+
+`VICTORY_ALLOC_JOURNAL=2` (a check, off by default) patches the title's three bump-allocator entry stubs
+(title+0x4d9d990, +0x555df00, +0x4e3cbf0) and, from 104, the chunk-node stores at +0x4e9b4e2. Each stub is
+byte-checked before it is patched. The hooks note the pieces handed out in the 174 MB buffer's view heap, about
+22,000 a frame (5.6 MB). The check compares what the journal says was written with what the guards and a full
+64-byte comparison find:
+- 100 (three stubs): the guards' first writes about 20 % late or missed; the allocator's chunk handoff was the
+  writer.
+- 104 (with the chunk nodes): 1.8-3.2 % late or missed; the writers left were ours (`descriptor::record` and
+  `descriptor::copy_simple`, the title's view creation and copies into the heap), a free-list push of a fixed
+  pool (title+0x4fb05b8, never in an allocator's piece) and per-thread lists (title+0x325b…, +0x399ca0).
+- 108 (ours noted directly, about 10,500 writes a frame; the check split by the allocator's blocks): 432 of the
+  heap's 608 blocks are the allocator's. In them, missed 0.00 in all three last lines, for the guards' first
+  writes (about 147 a frame) and for the 64-byte pieces (about 61,000); late 0.3-0.9 % and 0.17-0.35 %.
+No crash in any of the three; fps 17.4, 16.7 (not judged in a check). Next: `=1`, which drops the allocator's
+blocks' guards and takes their writes from the journal, as one A/B pair (the fault book put the view heap's
+guards at 13.9 ms a frame of the title threads' waiting).
+
+### Where the CPU goes (`[defcpu-1128]`, opus-innovator's, 103, reading only)
+
+In the room window, all 20 logical processors average 67.5 % busy; the performance cores 68-86 % at about
+4,915 MHz (full turbo), the efficient cores 53-66 %. So not saturated, but both halves of a performance core
+are busy about three quarters of the time and often share it, which fits the same work running about 10 %
+slower when more of it overlaps. victory.exe uses about 10.6 processors: the title's 40 threads 4.2, our list
+workers 3.6, the submitting thread 0.72 (busy 72 % of the frame). About a third of the title threads' running
+time is its frame throttle spinning while it waits for us (Sleep(0) and a pause loop; a Ryzen waits in mwaitx
+instead). Page faults are not ours: 4,300 a second of the system's 120,000 (run 107).
+
+### The sun in square blocks (`[sunblocks-1128]`, reading and one offline translation)
+
+Read from the shots: the edges fall on an 8-pixel grid of the 1280x720 picture, the size of the sun shadows'
+tiles; there are lit tiles inside shadow and dark ones inside sun, with the structure builder and without, and
+with every size fix above. Two programs are dropped every frame on this card in all runs, builder on or off:
+`02384a60fda6f2d0` (a water light program) and `369cbe906ea72764`, both refused as "a wave of 64 lanes on a
+host of 32-lane waves"; four more now and then. Translating the 64-lane shadow programs offline as for a
+32-lane host (`VICTORY_HOST_WAVE=32`, `VICTORY_WAVE_WHY=1`): Denoise, ShadowRevealTiles and its first form,
+MinMaxDilate5x5, ShadowTileClassify and ShadowTileBalanceRTCost translate in their first form, not the
+approximate one, so a half-tile result from that is ruled out. The lead left: cross-lane reads right after a
+per-lane loop (in the mask generator, the ray trace and the two tile-cost programs). On NVIDIA, lanes that
+leave a loop early can run on as their own wave, so a ballot or first-lane read behind the loop sees part of the
+wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed it with `VICTORY_LOOPS_WAVE`
+and `VICTORY_LDS_FIRST_INIT` (its commit 64d4931), which this tree does not have. They are being ported behind
+switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
 
 ### Also tried today, no gain
 

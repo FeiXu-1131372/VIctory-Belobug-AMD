@@ -1458,8 +1458,14 @@ fn record(handle: u64, view: View) {
         return;
     }
     let [i, generation] = words_for(view);
+    // The frame allocator's journal (`crate::port_alloc`): our write into
+    // its heap, noted before (its check) and after (trusted).
+    #[cfg(windows)]
+    crate::port_alloc::wrote(handle as usize, 12);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    #[cfg(windows)]
+    crate::port_alloc::wrote(handle as usize, 12);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1611,11 +1617,16 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // The frame allocator's journal: as in `record`.
+        #[cfg(windows)]
+        crate::port_alloc::wrote(dst as usize, len as usize);
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
             crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
         };
+        #[cfg(windows)]
+        crate::port_alloc::wrote(dst as usize, len as usize);
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {

@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -131,9 +131,9 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
-    /// With [`card_touched_list`]: the copy itself, put on [`CARD_TOUCHED`]
-    /// when `touched` is set ([`card_listed`]).
-    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// Its bit in [`TOUCHED_BITS`] and its place in [`TOUCHED_SLAB`]
+    /// ([`card_slot`]; [`NO_SLOT`] once all are handed out).
+    slot: u32,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -346,14 +346,69 @@ fn card_touched_list() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
 }
 
-/// With [`card_touched_list`]: the copies whose `touched` was set since
-/// [`card_dirty`] last took this list. A copy may be on it twice, or be on it
-/// and have nothing to take: the flag, swapped under the copy's own lock,
-/// decides.
-static CARD_TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Card sides that can have a slot at once ([`card_slot`]): 4,358 were
+/// alive in run 84-bc-prof.
+const CARD_SLOTS: usize = 1 << 16;
+
+/// A card side without a slot: with [`card_touched_list`], touching it sets
+/// [`TOUCHED_OVER`] and the next [`card_dirty`] walks [`CARDED`] for such.
+const NO_SLOT: u32 = u32::MAX;
+
+/// With [`card_touched_list`]: one bit per card side's slot, set when its
+/// `touched` goes up and taken by [`card_dirty_listed`]. Runs 94/95 and 98/99
+/// (a list under one lock, a fence and a counted reference each time a flag
+/// went up) took 2.9 ms a frame off the walk but gave it back where the
+/// refreshes touch copies (planning steps done on the card about +1.5 ms,
+/// the lists' steps +1.6 to +3.4): the refreshing threads waited on that one
+/// lock. A bit costs one atomic or.
+static TOUCHED_BITS: [AtomicU64; CARD_SLOTS / 64] = [const { AtomicU64::new(0) }; CARD_SLOTS / 64];
+
+/// Each slot's copy, put there when it joins [`CARDED`] ([`card_knows`]);
+/// locked by [`card_dirty_listed`] and at joining, not on the write path.
+static TOUCHED_SLAB: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// A card side without a slot was touched ([`NO_SLOT`]).
+static TOUCHED_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Slots handed out so far, and those given back by card sides let go.
+static SLOTS_NEXT: AtomicU32 = AtomicU32::new(0);
+static SLOTS_FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// A slot for a new card side: one given back, else the next; none without
+/// [`card_touched_list`], so the walk's path stays as it was.
+fn card_slot() -> u32 {
+    if !card_touched_list() && !cfg!(test) {
+        return NO_SLOT;
+    }
+    if let Some(slot) = SLOTS_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return slot;
+    }
+    let slot = SLOTS_NEXT.fetch_add(1, Ordering::Relaxed);
+    if (slot as usize) < CARD_SLOTS { slot } else { NO_SLOT }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        // Its bit may still be up and its place still hold it: whoever gets
+        // the slot next is looked at once for nothing, or is found by
+        // `card_knows`.
+        if self.slot != NO_SLOT {
+            SLOTS_FREE.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+        }
+    }
+}
+
+/// `slot`'s bit up ([`TOUCHED_BITS`]), or [`TOUCHED_OVER`] for none.
+fn touched_bit(slot: u32) {
+    if slot == NO_SLOT {
+        TOUCHED_OVER.store(true, Ordering::Release);
+    } else {
+        TOUCHED_BITS[slot as usize / 64].fetch_or(1 << (slot % 64), Ordering::Release);
+    }
+}
 
 /// A copy in the card's memory joins [`CARDED`]; with
-/// [`card_touched_list`] it also knows itself, to go on [`CARD_TOUCHED`].
+/// [`card_touched_list`] it also takes its place in [`TOUCHED_SLAB`].
 fn card_listed(shadow: &Arc<Shadow>) {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
     if card_touched_list() {
@@ -361,32 +416,35 @@ fn card_listed(shadow: &Arc<Shadow>) {
     }
 }
 
-/// [`card_listed`]: the copy's card side knows the copy.
+/// [`card_listed`]: the copy in its slot's place. Touched before (its bit
+/// may have been taken while the place was empty): the bit up again. The
+/// slab's lock orders this with [`card_dirty_listed`]: if that found the
+/// place empty, this finds the flag it did not take down.
 fn card_knows(shadow: &Arc<Shadow>) {
     if let Some(card) = &shadow.card {
-        let _ = card.me.set(Arc::downgrade(shadow));
-        // Touched before it knew itself (the fence pairs with the one in
-        // `card_touch`).
-        std::sync::atomic::fence(Ordering::SeqCst);
+        if card.slot != NO_SLOT {
+            let mut slab = TOUCHED_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+            let at = card.slot as usize;
+            if slab.len() <= at {
+                slab.resize_with(at + 1, std::sync::Weak::new);
+            }
+            slab[at] = Arc::downgrade(shadow);
+        }
         if card.touched.load(Ordering::Acquire) {
-            CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+            touched_bit(card.slot);
         }
     }
 }
 
 /// Something was put into the card side's `dirty` (its lock held): the flag
-/// up, and with `listed` ([`card_touched_list`]) the copy on
-/// [`CARD_TOUCHED`] if the flag was down.
+/// up, and with `listed` ([`card_touched_list`]) its bit if the flag was
+/// down. The flag is read first, as a copy is mostly touched again before
+/// it is taken; under the copy's lock that read sees a take's swap.
 fn card_touch(card: &Card, listed: bool) {
     if !listed {
         card.touched.store(true, Ordering::Release);
-    } else if !card.touched.swap(true, Ordering::AcqRel) {
-        // (With `card_knows`' fence: if this finds no `me`, that finds the
-        // flag up and lists the copy.)
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if let Some(me) = card.me.get() {
-            CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
-        }
+    } else if !card.touched.load(Ordering::Relaxed) && !card.touched.swap(true, Ordering::AcqRel) {
+        touched_bit(card.slot);
     }
 }
 
@@ -804,18 +862,46 @@ fn card_taken(shadow: &Shadow, sent_as: u64, fetched: u64) -> Vec<(usize, usize)
         .unwrap_or_default()
 }
 
-/// [`card_dirty`] with [`card_touched_list`]: the copies on [`CARD_TOUCHED`]
-/// only, in the order of the walk (the order the copies were made in).
+/// [`card_dirty`] with [`card_touched_list`]: the copies whose bits are up
+/// ([`TOUCHED_BITS`]) only, in the order of the walk (the order the copies
+/// were made in). A touch that came before this call is seen: its slot was
+/// handed out and its bit set before.
 fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     static CALLS: AtomicU64 = AtomicU64::new(0);
-    let touched = std::mem::take(&mut *CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    let handed = (SLOTS_NEXT.load(Ordering::Relaxed) as usize).min(CARD_SLOTS);
+    let mut slots = Vec::new();
+    for (i, word) in TOUCHED_BITS[..handed.div_ceil(64)].iter().enumerate() {
+        if word.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let mut bits = word.swap(0, Ordering::AcqRel);
+        while bits != 0 {
+            slots.push(i * 64 + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+    let touched: Vec<Arc<Shadow>> = {
+        let slab = TOUCHED_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+        slots.iter().filter_map(|&at| slab.get(at).and_then(std::sync::Weak::upgrade)).collect()
+    };
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
-    for shadow in touched.iter().filter_map(std::sync::Weak::upgrade) {
-        // (Twice on the list: the second finds the flag down.)
+    for shadow in touched {
+        // (Another copy now in a slot given back: its flag is down.)
         let ranges = card_taken(&shadow, sent_as, fetched);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
+        }
+    }
+    if TOUCHED_OVER.swap(false, Ordering::AcqRel) {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        for shadow in carded.iter().filter_map(std::sync::Weak::upgrade) {
+            if shadow.card.as_ref().is_some_and(|c| c.slot == NO_SLOT) {
+                let ranges = card_taken(&shadow, sent_as, fetched);
+                if !ranges.is_empty() {
+                    out.push((shadow, ranges));
+                }
+            }
         }
     }
     out.sort_unstable_by_key(|(shadow, _)| shadow.id);
@@ -835,12 +921,13 @@ mod touched_tests {
     /// `VICTORY_CARD_TOUCHED`: what is taken is what the walk takes, the
     /// copies touched since the last asking with their offsets joined, each
     /// copy once, in the order the copies were made; one touched before it
-    /// knew itself is taken too.
+    /// knew itself is taken too, even when an asking took its bit before.
     #[test]
     fn only_touched_copies_are_taken() {
-        let mut sides = [vec![0u8; 1 << 16], vec![0u8; 1 << 16]];
+        let mut sides = [vec![0u8; 1 << 16], vec![0u8; 1 << 16], vec![0u8; 1 << 16]];
         let a = Shadow::unbacked(0x7000_0000, sides[0].as_mut_ptr(), 1 << 16, true);
         let b = Shadow::unbacked(0x7100_0000, sides[1].as_mut_ptr(), 1 << 16, true);
+        let c = Shadow::unbacked(0x7200_0000, sides[2].as_mut_ptr(), 1 << 16, true);
         let touch = |shadow: &Shadow, ranges: &[(usize, usize)]| {
             let card = shadow.card.as_ref().unwrap();
             let mut dirty = card.dirty.lock().unwrap();
@@ -848,7 +935,10 @@ mod touched_tests {
             card_touch(card, true);
         };
         let ours = |out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>| -> Vec<(u64, Vec<(usize, usize)>)> {
-            out.into_iter().filter(|(s, _)| Arc::ptr_eq(s, &a) || Arc::ptr_eq(s, &b)).map(|(s, r)| (s.id, r)).collect()
+            out.into_iter()
+                .filter(|(s, _)| Arc::ptr_eq(s, &a) || Arc::ptr_eq(s, &b) || Arc::ptr_eq(s, &c))
+                .map(|(s, r)| (s.id, r))
+                .collect()
         };
         touch(&b, &[(64, 128)]);
         card_knows(&a);
@@ -862,6 +952,13 @@ mod touched_tests {
         touch(&b, &[(8, 9)]);
         touch(&a, &[(4, 5)]);
         assert_eq!(ours(card_dirty_listed(3)), vec![(a.id, vec![(4, 5)]), (b.id, vec![(8, 9)])]);
+        // c touched with no place yet: the asking takes its bit and finds
+        // nothing; joining puts the bit up again.
+        touch(&c, &[(32, 48)]);
+        assert_eq!(ours(card_dirty_listed(4)), vec![]);
+        card_knows(&c);
+        assert_eq!(ours(card_dirty_listed(5)), vec![(c.id, vec![(32, 48)])]);
+        assert_eq!(ours(card_dirty_listed(6)), vec![]);
     }
 }
 
@@ -5089,7 +5186,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                me: Default::default(),
+                slot: card_slot(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -5229,7 +5326,7 @@ impl Shadow {
 
 #[cfg(test)]
 mod land_tests {
-    use super::{Card, PIECE, Shadow};
+    use super::{Card, PIECE, Shadow, card_slot};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -5246,7 +5343,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
-                me: Default::default(),
+                slot: card_slot(),
             size: len as u64,
         });
         Some(shadow)
@@ -5677,7 +5774,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
-                me: Default::default(),
+                slot: card_slot(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5915,7 +6012,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
-        me: Default::default(),
+        slot: card_slot(),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -6020,7 +6117,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                me: Default::default(),
+                slot: card_slot(),
                 size: len,
             };
             (on_card, Some(card))

@@ -210,6 +210,25 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The frame allocator's journal (VICTORY_ALLOC_JOURNAL=2, a check): the
+    // title's frame allocator tells the layer each piece it hands out.
+    #[cfg(windows)]
+    if execute && victory_hle::port_alloc::on() {
+        use victory_loader::alloc_sites::{Hooked, NODES, SITES, apply, apply_nodes};
+        let size = image.info().size_of_image as usize;
+        let noted = victory_hle::port_alloc::noted_address();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // function called is ours, a static one.
+        let (done, nodes) = unsafe { (apply(image.base(), size, noted, &SITES), apply_nodes(image.base(), size, noted, &NODES)) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        let nodes_patched = nodes.iter().filter(|d| **d == Hooked::Done).count();
+        println!(
+            "frame allocator journal: {patched} of {} entries and {nodes_patched} of {} chunk-node stores of the title's frame allocator patched",
+            SITES.len(),
+            NODES.len()
+        );
+        victory_hle::port_alloc::hooked(image.base(), size, patched + nodes_patched);
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

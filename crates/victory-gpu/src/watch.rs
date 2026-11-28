@@ -1631,6 +1631,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        // (The frame allocator's journal's check: an asking all the same,
+        // with nothing written.)
+        if let Some(look) = crate::port_alloc::asking(start, end) {
+            crate::port_alloc::asked(look, &[]);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1689,7 +1694,25 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     slow(us);
                 }
             }
-            written?
+            let mut pages = written?;
+            // The frame allocator's journal trusted (VICTORY_ALLOC_JOURNAL=1,
+            // `crate::port_alloc`): the allocator's blocks that the guards
+            // left open are told written by the journal, by their parts.
+            let journaled = crate::port_alloc::journaled(first, last);
+            if !journaled.is_empty() {
+                let whole = !parts_on();
+                pages.extend(journaled.into_iter().map(|(block, parts)| (block, if whole { WHOLE } else { parts })));
+                pages.sort_unstable_by_key(|p| p.0);
+                // (A block told by both: what both say.)
+                pages.dedup_by(|later, kept| {
+                    let same = later.0 == kept.0;
+                    if same {
+                        kept.1 |= later.1;
+                    }
+                    same
+                });
+            }
+            pages
         }
     };
     if pages.is_empty() {
@@ -3058,6 +3081,20 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    // The frame allocator's journal's check (VICTORY_ALLOC_JOURNAL=2,
+    // `crate::port_alloc`): an asking that takes blocks of the view heap is
+    // counted before they are looked at, and its written ones are compared
+    // with their bytes at the last asking after.
+    let look = crate::port_alloc::asking(start, end);
+    let written = guard_blocks(start, end);
+    if let (Some(look), Some(written)) = (look, written.as_deref()) {
+        crate::port_alloc::asked(look, written);
+    }
+    written
+}
+
+/// [`guard`], all but the journal's check.
+fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -3137,7 +3174,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        // (With the frame allocator's journal trusted, `crate::port_alloc`:
+        // the allocator's blocks the guards hold no more are the journal's,
+        // told below by `writes`, and are not guarded again.)
+        let trusted = crate::port_alloc::owned_word(word) & !g.protected.word(word) & !g.aliased.word(word);
+        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word) | trusted;
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -3206,7 +3247,11 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
     tally(4, 1);
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        // (With the frame allocator's journal trusted, `crate::port_alloc`:
+        // the allocator's blocks the guards hold no more are the journal's,
+        // told below by `writes`, and are not guarded again.)
+        let trusted = crate::port_alloc::owned_word(word) & !g.protected.word(word) & !g.aliased.word(word);
+        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word) | trusted;
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -4182,12 +4227,16 @@ pub(crate) fn install() {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         let block = at / BLOCK;
-        if ours.is_none()
-            && PROTECTED.any(block, block + 1)
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            // The frame allocator's journal's check (VICTORY_ALLOC_JOURNAL=2):
+            // the title's first write since a guard, classed.
+            // SAFETY: the context the system passes, read.
+            let rsp = unsafe { (*context).Rsp } as usize;
+            crate::port_alloc::faulted(at, r.ExceptionAddress as usize, rsp);
             // SAFETY: the context the system passes, to go on from.
-            && crate::titlewrite::store(unsafe { &mut *context }, at)
-        {
-            return EXCEPTION_CONTINUE_EXECUTION;
+            if crate::titlewrite::store(unsafe { &mut *context }, at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
