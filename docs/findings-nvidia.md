@@ -1851,9 +1851,29 @@ no timeline).
   would answer the first. The copies' views are kept in the runtime's books and the host maps nothing. Its
   launcher credits it with "no cutscene freezes at scene cuts". It changes how a texture's bytes are read, not
   which bytes, so it isn't a texture-picture fix.
-- **Next, one run:** 157's set-up with the streaming log (`VICTORY_DSTORAGE_LOG`). Each second it gives the title's
-  mapping calls (milliseconds in all, the longest, the wait for our lock, and each kind of system call) and every
-  streaming request's times. It needs no A/B and no probe.
+- **The run that settled it:** 170 below, with the streaming log (`VICTORY_DSTORAGE_LOG`).
+
+**170-streamlog** (08:40, the 08:29 diag build of 7a66b76 with the shared tree's changes, 157's scene and keys, the
+default with `VICTORY_LOG=info,victory_gpu::frame=debug` and `VICTORY_DSTORAGE_LOG`; no A/B, probe, timeline or
+shots). Per second of the log's mapping line, 150-240 s:
+- **The streaming is light work:** the DirectStorage workers averaged 0.0-0.3 busy, and 1.5 at the peak (179 s:
+  2,327 requests, 87 MB read, 192 MB written). So the workers don't crowd the processors.
+- **The spikes go with the title's mapping calls.** 18 seconds had a frame past 70 ms, and 72 had none. The
+  seconds with a spike against those without:
+  - the title's mapping calls: 75.9 against 37.9 ms a second;
+  - its page-mapping copies: 34.0 against 7.9 ms;
+  - the host's system calls inside them (unmap, split, map, commit): 38.8 against 11.7 ms;
+  - waiting for our lock: 11.1 against 1.4 ms.
+  - The worst seconds (179, 182 and 186 s; 3-8 frames past 70 ms, up to 86 ms) had 2,380-3,069 page-mapping copies
+    each.
+- **The worst frame, 119 ms at 238 s:** in that second the title's mapping calls took 299 ms, of them 185 ms of
+  unmaps and 118 ms waiting for our lock.
+- **Without the spikes, the stretch costs little:** 52-60 ms a frame, as 157's.
+
+So the host's mapping makes the spikes. Next is foxhound's soft views for the copies (fb838e8, on the lazy views
+of f12996c, both readmet3xt-lab), off by default, with 170 as its baseline. A port needs about 1,450 lines [EST] and
+fixes for our tree first: the order of our two mapping locks, our own reads of title memory through a view the
+host hasn't mapped (they would read zeros), and the guards' lock taken alone where our port takes it shared.
 
 **Also measured, the card's in-place rules on this driver** (`inplace::probe` on the card, from a test in
 opus-innovator's worktree):
@@ -1908,7 +1928,9 @@ each, 165's scene, shots at every step [measured]:
 | 168-nohaze | `VICTORY_SKIP_PIPELINES=731a39171b568298` (the heat-haze and in-scattering pass, which VIctory-NVIDIA leaves out; skip seen in the log) | unchanged |
 | 169-foxlook | VIctory-NVIDIA's picture switches our tree has (its texture block, `AMBIENT_AIR=1.5`, the haze pass out, its sync switches) | unchanged |
 | 169c-ldsinit | `VICTORY_LDS_FIRST_INIT=1`, `VICTORY_LOOPS_WAVE=1` (its translation defaults) | unchanged |
-| 169d-ldsbounds | those two and `VICTORY_LDS_BOUNDS=1` (its group-memory bounds, ported) | the wall's staircases gone; blocks left on the toilet, the pillar's edge and a walking woman's legs |
+| 169d-ldsbounds | those two and `VICTORY_LDS_BOUNDS=1` (its group-memory bounds, ported) | unchanged (first read as the wall's staircases gone; wrong, see below) |
+| 171-boundsdef | none: the bounds now on by default for 32-lane hosts (new build, translated anew) | unchanged |
+| 172-earlydepth | `VICTORY_EARLY_DEPTH=1` (VIctory-NVIDIA's 41b4a05, ported off by default) | unchanged |
 
 opus-innovator's offline diff of the six sun-chain programs translated by both forks for a 32-lane host
 (no card, `VICTORY_HOST_WAVE=32`) [code]: LOOPS_WAVE, LDS_FIRST_INIT and WAVE64_PORT change none of the six (which
@@ -1919,11 +1941,65 @@ had none, so a filter tap past a tile's edge read our counter, and a write there
 the switch on, 0ea6 has the same 27 guards, and the trace 559d and the tile program f11c come out line for line as
 VIctory-NVIDIA's; unset, all six as before.
 
-169d ran at 19.23 fps (±1.5 %), no cost seen. `VICTORY_LDS_BOUNDS` is now on by default on hosts of 32-lane waves
-only (`=0` off, `=1` on any host); the shader cache keys on its value for the host, so translations made without
-it are not served. A host of 64-lane waves (AMD) keeps its translations; this PC cannot test AMD. The blocks left
-come from something else: next, 0ea6's lane-base preamble (VIctory-NVIDIA counts active lanes where ours takes the
-lane's number) and the passes that read the denoiser's output.
+**Correction [measured].** At three times the size, 05-blocks and 06-measured of 165, 169d, 171 and 172 side by side:
+the 8x8 staircases are in all four, on the wall by the stall door, the toilet, the pillar's edge and the inmate's
+legs. Their shapes move between runs (the sun patches are drawn anew each frame), which the first, smaller
+comparison read as 169d removing the wall's. So the bounds did not visibly change the blocks; neither did the
+early depth test. The commit that made the bounds a default (62cf63f) says they caused the blocks: that is wrong.
+They stay as the console's rule for group memory (VIctory-NVIDIA's default too), at no cost seen: 169d 19.23 fps
+(±1.5 %), 171 18.4 (±2.3 %); on by default on hosts of 32-lane waves only (`=0` off, `=1` on any host), the shader
+cache keyed on its value for the host. A host of 64-lane waves (AMD) keeps its translations; this PC cannot test
+AMD. 172 measured 15.31 fps (±9.9 %, 17 readings), too loose to call a cost; `VICTORY_EARLY_DEPTH` stays off.
+
+opus-innovator's offline sweeps [code]: with the bounds, the denoiser's remaining difference (VIctory-NVIDIA counts
+active lanes where ours takes the lane's number) is equal while the base is taken, where an 8x8 group is two full
+32-lane waves; 59 of the 338 compute programs bound after the denoiser translate differently, all equal or probably
+equal (lane-base preambles, size queries placed elsewhere, six with other branch layouts). Left: the pixel
+programs, and what the programs are given rather than how they are translated.
+
+### The sun's 8x8 blocks and glowing hair: pipelines loaded with other static samplers (`[statsamp-1129]`, 173-173d)
+
+**Found [measured].** The blocks of sunlight and the character's hair glowing flat orange come from one fault:
+pipelines with static samplers loaded from the pipeline library sample through other samplers. VIctory-NVIDIA's
+7fa0e95 (readmet3xt-lab) found it on a 4070 SUPER: the driver puts each static sampler's place in a table of its own
+into the compiled pipeline, the places depend on which static samplers the process made first, and a pipeline
+loaded in another process keeps the places of the one that stored it. Its default makes such pipelines in every
+run. Our tree had the port gated on NVIDIA but off (`VICTORY_LIBRARY_STATIC_SAMPLERS=0` turns it on); no run had
+used it, so every run of ours loaded them from the library.
+
+| Run | Set-up | What it shows |
+|---|---|---|
+| 173-statsamp | the switch; warm `--used` made 0 (they were made already) | no verdict: made in play, 822 waiting at the end, 100 ms a frame waiting, draws dropped, the picture broken |
+| 173b-statsamp2 | the same after `warm --used --again` (3,205 made in 418 s) | no verdict: 769 still waiting at the end; the warm did not make them quick in play |
+| 173c-statsamp3 | 5 min at the window first (the step's 300 s cap stopped it there; 334 still waiting, 248 dropped against 171's 289) | the window frame matches VIctory-NVIDIA's at the same place: dark hair with rim light, where 171's glows orange |
+| 173d-statsamp4 | 8 min at the window; every pipeline made 53 s in (1,819 made, 1,351 loaded), none waiting after | no 8x8 block at 3x zoom: wall, pillar, toilet and legs clean, soft round patches as on VIctory-NVIDIA; 17.97 fps (+-5.5 %) against 171's 18.4 (+-2.3 %) |
+
+In play such pipelines are made at about 2.5 a second (1,800 of them); in 173d, the fourth run, the driver's disk
+cache had them and all were made during loading. The warm, which runs in processes of its own, did not fill that
+cache for the game (173b) [measured]; likely because the places, and so the compiled code, depend on each process's
+order [guess]. So the switch as it is costs one run of minutes of missing passes after each change of translation
+or driver. The fix that keeps the library: make every static sampler ever seen in one fixed order at device
+creation, before any pipeline, so each process gives them the same places (opus-innovator's; a stand-alone probe
+measures whether the place is taken at the root signature or the pipeline and whether replaying the order makes a
+loaded pipeline right; below). The other: samplers from a descriptor table instead of static ones (the shader code stays;
+root signatures and every bind site change; the sampler heap's 2,047 slots are shared with the title's).
+
+opus-innovator's probe (no game; RTX 5070 Ti, driver 32.0.16.1656; source kept outside the repo) [measured]. A compute
+program reads a 2x1 texture (0, 1) at u = 0.5 through a linear static sampler: 0.5 through its own sampler, 1
+through a point one. The pipeline is stored in one process and loaded in others, one process per line:
+- The fault is here: loaded after 10 other root signatures with static samplers, or after 10 other pipelines: 1,
+  wrong. Loaded with nothing first: 0.5. Made after the 10 (no library): 0.5.
+- The place is taken when the root signature is made, in first-seen order. Equal sampler states share a place (3
+  equal ones before the store, 1 before the load: right; 3 different ones: wrong). States that differed only in a
+  MaxLOD of 100-109 counted as one, so the driver seems to compare what the hardware keeps [inferred]. A released
+  root signature gives its place back.
+- Replaying the order works: the program's own sampler made first, then the 10, then the load: 0.5.
+- 2,000 one-sampler root signatures take 49 ms (2,000 compute pipelines 300 ms), so a replay at start costs ~50 ms.
+So the fix being built: every static-sampler state ever met, in a list beside the library (appended under a file
+lock); one root signature per entry made in that order right after the device, before anything else with static
+samplers, and kept for the process's life; a pipeline whose sampler is new to the process (not in the list at its
+start) made and not stored, the state appended, so the warm's parallel processes stay right; the library's check
+holds the list's length and the hash of its entries, so today's library, stored in mixed orders, is replaced once.
 
 ### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
 

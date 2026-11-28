@@ -1717,8 +1717,8 @@ pub(super) fn wave64_port() -> bool {
 /// (`VICTORY_LDS_BOUNDS`): reads give 0 and writes are dropped. Without, they are taken as
 /// inside; there the host's memory is undefined, and behind the program's dwords lie ours
 /// (meetings, exchanges). The sun shadows' denoiser (8x8 tiles, 128 dwords) reads past its
-/// tile's memory at 27 places: on a host of 32-lane waves without the bounds, lit and dark
-/// 8x8 blocks in the sun patches. `1`: on, `0`: off; unset (or any other value): on for a host
+/// tile's memory at 27 places (the sun's 8x8 blocks are not from that: runs 171, 172).
+/// `1`: on, `0`: off; unset (or any other value): on for a host
 /// of 32-lane waves only, so a host of 64-lane waves (AMD) keeps its translations. After
 /// VIctory-NVIDIA (trustno1-coder, 64d4931), where it is on unless `=0`. Part of the
 /// translation: the shader cache keys on it (`victory-gpu`'s does).
@@ -2199,6 +2199,14 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // The console's early depth test, where it asks for one and the switch is on
+        // (`VICTORY_EARLY_DEPTH`).
+        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
+                == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
