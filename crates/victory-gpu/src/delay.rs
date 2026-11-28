@@ -4,7 +4,12 @@
 //! thread did not: `VICTORY_SEND_BESIDE` took 6.6-6.9 ms off it, and its other parts grew by as much).
 //! The method is the one causal profilers such as Coz use, by slowing down instead of speeding up.
 //!
-//! Diagnostics only, never for play: both are off unless set, and a run with one says so in its log.
+//! A third, [`told`], delays what tells the title the card is done (the relay's read-backs, bottom-of-pipe writes
+//! and fence signals): the title's frame throttle waits on those (`[bc-prof-1128]`), so it asks whether the
+//! loop title, submission, card, landing and back to the title is what the frame waits for, and not one stage's
+//! work. A timeline cannot say: it does not see who ends a wait on memory.
+//!
+//! Diagnostics only, never for play: all are off unless set, and a run with one says so in its log.
 //! Either can join the in-run alternation (`VICTORY_AB=30,VICTORY_DELAY_SUBMIT_US`, [`crate::ab`]): it is
 //! then on in every other phase, with its own variable's microseconds or its default, and one run
 //! measures both sides in the same scene.
@@ -13,8 +18,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Microseconds spun, since the start, by [`submit`] and [`present`].
-static SPUN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Microseconds spun, since the start, by [`submit`], [`present`] and [`told`].
+static SPUN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The probe's microseconds: its variable's, or `default` when only the in-run alternation names it
 /// (`alternated`); 0, off, otherwise. At most 0.1 s.
@@ -86,6 +91,21 @@ pub(crate) fn present() {
     let us = *US.get_or_init(|| read(NAME, std::env::var("VICTORY_DELAY_PRESENT_US").ok(), alternated(NAME), 10_000));
     if us > 0 && now(NAME) {
         say(NAME, spin(us, &SPUN[1]), &SPUN[1]);
+    }
+}
+
+/// `VICTORY_DELAY_TOLD_US=<n>` (off by default; for measuring only): the relay's thread spins `n` microseconds
+/// before it tells the title what a landing finished (`Host::relay_land`): its read-backs, bottom-of-pipe writes
+/// and fence signals all come that much later, and so do the landings behind it on that thread. About 10
+/// landings a frame: 1,000 (the default in the alternation) is about 10 ms a frame. The relay's thread works
+/// some 12-19 ms of a 41-78 ms frame (run 130), so that much more leaves it time to spare: what the frame does
+/// is the delay's, not a thread out of time.
+pub(crate) fn told() {
+    const NAME: &str = "VICTORY_DELAY_TOLD_US";
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| read(NAME, std::env::var("VICTORY_DELAY_TOLD_US").ok(), alternated(NAME), 1_000));
+    if us > 0 && now(NAME) {
+        say(NAME, spin(us, &SPUN[2]), &SPUN[2]);
     }
 }
 

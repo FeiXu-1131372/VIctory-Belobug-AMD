@@ -1349,6 +1349,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// Its prelude was reset with the list and is open for recording
+    /// ([`prelude_ahead`]).
+    prelude_open: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1399,6 +1402,36 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_PRELUDE_AHEAD=1` (off by default; being measured): a list's
+/// prelude (its allocator and its list) is reset when the list itself is
+/// ([`HostList::reset`], after the list's last submission has run, on the
+/// thread that resets it), and left open; at submission
+/// [`HostList::prelude`] records into it with no reset. On this PC's NVIDIA
+/// driver the two calls took the submitting thread, the frame's wall
+/// (`[causal-1129]`), about 2.3 ms a frame: 14 of its 370 samples in run
+/// 133's stack profile, about 145 us a prelude [EST]. The threads that reset
+/// host lists have time to spare. Not vendor-gated (the calls are the same on
+/// every card); this PC cannot test AMD. It can join `VICTORY_AB`: only who
+/// resets changes with the phases, and a prelude found open is never reset
+/// twice.
+fn prelude_ahead() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_PRELUDE_AHEAD")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRELUDE_AHEAD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a list's prelude is reset with the list, not at submission (VICTORY_PRELUDE_AHEAD=1)");
+        }
+        on
+    })
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -3388,6 +3421,8 @@ fn joins_asked() -> (usize, usize) {
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+        #[cfg(feature = "diagnostics")]
+        crate::queue::behind::not_joined(crate::queue::behind::WHY_STEPS);
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -3395,6 +3430,8 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     // fence signals right after the query finishes (`VICTORY_BVH_SIZES_FENCE=1`
     // or `VICTORY_BVH_SIZES_TRAP=1`).
     if crate::memory::sizes_early() && ahead.iter().any(|l| crate::memory::list_asks_sizes(l)) {
+        #[cfg(feature = "diagnostics")]
+        crate::queue::behind::not_joined(crate::queue::behind::WHY_OTHER);
         return false;
     }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -3405,7 +3442,12 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    let free = blocked_by(&joined, next, false).is_none();
+    #[cfg(feature = "diagnostics")]
+    if !free {
+        crate::queue::behind::not_joined(crate::queue::behind::WHY_WRITES);
+    }
+    free
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4419,6 +4461,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -5304,10 +5347,23 @@ impl Host {
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                // `VICTORY_READ_TRAP_LEN` (a diagnostic, `crate::readtrap`): the
+                // copies it is for are guarded again before the title is told.
+                let mut trapped: Vec<(u64, u64)> = plans
+                    .iter()
+                    .flat_map(|(plan, _)| plan.ranges.iter().map(|r| r.shadow.span()))
+                    .filter(|&(_, len)| crate::readtrap::wanted(len))
+                    .collect();
+                trapped.sort_unstable();
+                trapped.dedup();
+                for (start, len) in trapped {
+                    crate::readtrap::landed(start, len);
+                }
             }
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        crate::delay::told();
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -7016,6 +7072,19 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // `VICTORY_PRELUDE_AHEAD`: its prelude too, here and not on the
+        // submitting thread. It ran ahead of the list, on the same queue.
+        if prelude_ahead()
+            && let Some(Some((allocator, list))) = self.prelude.get()
+            && !self.prelude_open.load(Ordering::Acquire)
+        {
+            // SAFETY: as above: the prelude ran before the list did.
+            let opened = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
+            if let Err(e) = opened {
+                fail(format_args!("a host state prelude did not reset ({e})"));
+            }
+            self.prelude_open.store(true, Ordering::Release);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -7406,11 +7475,12 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Reset already, with the list, and open ([`prelude_ahead`]).
+        let open = self.prelude_open.swap(false, Ordering::AcqRel);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            (if open { Ok(()) } else { allocator.Reset().and_then(|()| list.Reset(allocator, None)) }).and_then(|()| {
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }

@@ -767,6 +767,34 @@ fn wc_no_back_min() -> u64 {
 /// were left on the card ([`wc_no_back`]).
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether what shaders write into a copy in the card's memory of exactly
+/// `len` bytes stays on the card, as [`wc_no_back`] has it for write-combined
+/// memory (`VICTORY_NO_BACK_LEN=<bytes>[,<bytes>...]`; unset: none, the
+/// default; with `VICTORY_AB` on and off while the title runs). A
+/// measurement: run 124's copy of 21 MB, fetched and landed whole every frame
+/// (some 27 ms a frame of the landing threads), which the title never writes,
+/// if `VICTORY_READ_TRAP_LEN` finds that its CPU does not read it either.
+/// The risks are [`wc_no_back`]'s: a read of the title's CPU gets older
+/// bytes, a page it writes goes up whole over what shaders wrote in it, and
+/// another copy of the same bytes does not see what shaders wrote.
+fn no_back_len(len: u64) -> bool {
+    static LENS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let lens = LENS.get_or_init(|| {
+        std::env::var("VICTORY_NO_BACK_LEN")
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    });
+    if !lens.contains(&len) {
+        return false;
+    }
+    // Diagnostics: on and off while the title runs (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_NO_BACK_LEN") {
+        return on;
+    }
+    true
+}
+
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none; 4096 by default
 /// on an NVIDIA card, `crate::switch::NVIDIA_DEFAULTS`).
@@ -2003,7 +2031,10 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    // Asked once: `available_parallelism` asks Windows each time, and this is
+    // called for every wide refresh (about 0.2-0.3 ms a frame in 133-tl2's profile).
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
 fn workers() -> &'static Workers {
@@ -3777,6 +3808,19 @@ impl Shadow {
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
+        // A copy of a size named in `VICTORY_NO_BACK_LEN`: the same.
+        if self.card.is_some() && no_back_len(self.len) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    "what shaders write in a copy stays on the card (VICTORY_NO_BACK_LEN; said once)"
+                );
+            }
+            self.written.store(true, Ordering::Relaxed);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4589,6 +4633,10 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // `VICTORY_READ_TRAP_LEN` (a diagnostic, `crate::readtrap`): guarded
+        // again once the refresh, whose look at what was landed reads the
+        // pages, is done.
+        let _trap = crate::readtrap::Refresh::of(self.start, self.len);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {

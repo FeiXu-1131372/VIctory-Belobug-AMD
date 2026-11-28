@@ -492,6 +492,8 @@ impl<W: Work> Lane<W> {
                 })
             };
             let Some((at, next, next_sizes)) = next else {
+                #[cfg(feature = "diagnostics")]
+                not_joined(WHY_END);
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -505,6 +507,8 @@ impl<W: Work> Lane<W> {
                 }
                 state.items.insert(at, next);
                 state.running_sizes = sizes_num;
+                #[cfg(feature = "diagnostics")]
+                not_joined(WHY_FOLDED);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -702,22 +706,40 @@ impl Work for Job {
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
                 if !met {
+                    #[cfg(feature = "diagnostics")]
+                    not_joined(WHY_VALUE);
                     return Err(next);
                 }
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    #[cfg(feature = "diagnostics")]
+                    not_joined(WHY_FENCE);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                let full = count >= most || lists.1.len() + runs.len() > most_lists;
+                #[cfg(feature = "diagnostics")]
+                if full {
+                    not_joined(if count >= most { WHY_PARTS } else { WHY_LISTS });
+                }
+                if full || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Present(..) => {
+                #[cfg(feature = "diagnostics")]
+                not_joined(WHY_PRESENT);
+                return Err(next);
+            }
+            Job::Joined(..) | Job::Lists(..) => {
+                #[cfg(feature = "diagnostics")]
+                not_joined(WHY_OTHER);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -839,6 +861,50 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+
+/// Diagnostics: why the parts that follow a submission in its queue stopped
+/// being taken along with it (`VICTORY_JOIN_PARTS`), a count each, for the
+/// frame-rate line. A frame has some 29 parts and the line holds some 16
+/// entries when one is added (run 133), yet about two parts go as one: these
+/// say what ends a join.
+#[cfg(feature = "diagnostics")]
+static WHY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Nothing more of its queue in the line.
+#[cfg(feature = "diagnostics")]
+const WHY_END: usize = 0;
+/// A folded entry still waiting.
+#[cfg(feature = "diagnostics")]
+const WHY_FOLDED: usize = 1;
+/// The most parts (`VICTORY_JOIN_PARTS`).
+#[cfg(feature = "diagnostics")]
+const WHY_PARTS: usize = 2;
+/// The most lists (`VICTORY_JOIN_LISTS`).
+#[cfg(feature = "diagnostics")]
+const WHY_LISTS: usize = 3;
+/// The next part has a title buffer copy or a step of ours on title memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) const WHY_STEPS: usize = 4;
+/// The next part reads or changes what those ahead give their shaders or write.
+#[cfg(feature = "diagnostics")]
+pub(crate) const WHY_WRITES: usize = 5;
+/// A wait for a memory value not met, nor known to be met by those ahead.
+#[cfg(feature = "diagnostics")]
+const WHY_VALUE: usize = 6;
+/// A wait for a fence not met, nor signalled by those ahead.
+#[cfg(feature = "diagnostics")]
+const WHY_FENCE: usize = 7;
+/// A present.
+#[cfg(feature = "diagnostics")]
+const WHY_PRESENT: usize = 8;
+/// Anything else (a size query ahead, lists still recorded, a joined entry).
+#[cfg(feature = "diagnostics")]
+pub(crate) const WHY_OTHER: usize = 9;
+
+/// Counts a join ended for `why` ([`WHY`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn not_joined(why: usize) {
+    WHY[why].fetch_add(1, Relaxed);
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1145,6 +1211,26 @@ pub(super) fn line(frames: f64) {
         closes[0],
         closes[1]
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let w: Vec<f64> = WHY.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "joins of parts ended, per frame (VICTORY_JOIN_PARTS): {:.1} at the end of their queue's entries in the line, \
+             {:.1} at a folded entry still waiting, {:.1} at the most parts, {:.1} at the most lists, {:.1} at a title buffer \
+             copy or a step of ours, {:.1} at what those ahead write or give their shaders, {:.1} at a memory wait not met, \
+             {:.1} at a fence wait not met, {:.1} at a present, {:.1} at something else",
+            w[WHY_END],
+            w[WHY_FOLDED],
+            w[WHY_PARTS],
+            w[WHY_LISTS],
+            w[WHY_STEPS],
+            w[WHY_WRITES],
+            w[WHY_VALUE],
+            w[WHY_FENCE],
+            w[WHY_PRESENT],
+            w[WHY_OTHER]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -214,6 +214,18 @@ impl Drop for Span {
     }
 }
 
+/// A span of ours that began at `began` ([`ticks`]; 0: nothing is
+/// recorded) and ends now, with two numbers of the caller's in its `a` and
+/// `b`: kept if it lasted `shortest` microseconds or more.
+pub(crate) fn span_from(name: &'static str, began: u64, a: u64, b: u64, shortest: u64) {
+    if began != 0 && on() {
+        let now = ticks();
+        if micros(now.saturating_sub(began)) >= shortest {
+            put(Kind::Span, name, (began, now), a, b, 0);
+        }
+    }
+}
+
 /// List calls closer than this (microseconds) are one event.
 const RUN_GAP: u64 = 10;
 

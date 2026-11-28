@@ -1504,6 +1504,68 @@ wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed
 and `LDS_FIRST_INIT` switches (its commit 64d4931), which this tree does not have. They are being ported behind
 switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
 
+### A 21 MB copy the title never reads (`[readtrap-1129]`, `[noback-1129]`, opus-researcher's, 131, 134-136)
+
+One copy in the card's memory, 21,045,760 bytes of the title's private memory (not write-combined), is written by shaders
+and fetched and landed whole every frame: about 27 ms a frame of the landing threads and 9 of the relay's wall (124).
+`VICTORY_READ_TRAP_LEN=<bytes>` (new, a diagnostic) puts a guard page on that copy's title memory after each landing and
+after the next refresh, and counts the first touch of each page by thread and instruction. 131 (one page in 16):
+136,543 touches, all ours. 135 (`VICTORY_READ_TRAP_EVERY=1`, all 10,198 pages twice a frame, 180 s in the room):
+2,077,410 touches, every one a read by our landing, relay, submitting or spreading threads; none by the title.
+
+`VICTORY_NO_BACK_LEN=<bytes>` (new, off) sends that copy down the write-combined path: no compare, fetch, merge or echo
+look. 134, `VICTORY_AB=20` over it: -3.1 +-0.9 ms a frame with the draws as covariate (-5.0 +-1.1 with a trend; paired
+median -7.5); the relay's landing 17.0 to 11.0 ms, copying back 12.3 to 7.1, the submitting thread's lists' steps -4.6,
+the card idle behind us -4.5. 136, held on for the whole run: 19.18 fps against 129's 17.98, and its five shots match
+129's. It names a size, so it is a tool, not a default. The default candidate is opus-innovator's and opus-researcher's
+"lazy landing": the copy's CPU side takes the fetch, title memory is left alone behind guard pages, and a page is
+brought current at its first touch (kernel reads and writes hooked); a copy goes back to the eager path at the
+title's first touch. Being written, behind a switch.
+
+### What holds the frame (`[told-1129]`, `[tl2-1129]`, 130, 132, 133)
+
+132 (opus-innovator's third causal probe, `VICTORY_DELAY_TOLD_US`, in-run A/B with the submit probe): about 10 ms a
+frame of delay before the relay tells the title what a landing finished moved the frame 0.0 +-1.1 ms; 9.7 ms a frame
+on the submitting thread moved it +7.6 to +9.1 (78-93 %). In 133's timeline the chain names the title's threads for
+about 25 ms a frame, but 76 % of thread 23464's samples are its frame throttle spinning (Sleep(0)) until frame N-2
+is told: back-pressure from the submitting thread, not a second wall. The submitting thread's 61.5 ms a frame
+(133, self times): the spread refreshes 9.8 and 6.2 waiting for their last job; copies in the card's memory 10.0
+(the walk over every carded copy 4.6); the lists' steps 7.5; GetWriteWatch 5.7; list preludes 4.8 (the driver's
+allocator and Reset 2.3); ExecuteCommandLists 2.0. Title write faults take 38 ms a frame of title-thread time,
+14 of it waiting for the guards lock behind a holder alone (being named by new spans).
+
+Three more points (opus-innovator's reading of the same files):
+- **The probes' count lines** come at the 1,024th delay and each doubling, not at the end, so the last one is not the
+  run's total. The delay a frame is now taken between the last two lines (`ab-read.py`): 16.3 delays and 9.8 ms a
+  frame for the submit probe, against 16.1 submissions a frame.
+- **TOLD rules out the relay's CPU, and the loop only weakly:** each 1 ms spin delays one landing's telling, so the
+  loop's latency grew by only about 1-2 ms a frame [EST], about +0.5-1 ms of frame if the loop held it. With the
+  submit probe at 78-93 % the loop is not the wall. In every set of bits the frame is the submitting thread's
+  "worked" plus 1.2-1.8 ms (phases 4-22).
+- **The spread refreshes are bound by their longest job, not by their order:** 75 a frame, 22.7 ms of the
+  submitting thread's wall. The refreshes' own durations, laid out on 6 threads, take 10.7 ms in the order seen
+  and 10.45 largest first, which is the bound max(sum/6, longest). The longest jobs are big copies' asking: a
+  9.2 ms one is 1.6 ms of guard blocks and 6.2 ms "published" with nothing recorded inside; an 8.4 ms one holds
+  one VirtualProtect of 4.6 ms. So a shorter guards hold shortens the wall too, not only the title's faults.
+
+### The guards lock's convoy, and the list preludes (`[convoy-1129]`, `[pollprel-1129]`, 137, 138)
+
+opus-researcher's spans (137, a timeline at 120 s; its profile 100-130 s overlapped it, which slows VirtualProtect, but
+the fault waits are the same outside the profile): title write faults wait 16.7 ms a frame for the guards lock shared,
+nearly always with nobody holding it alone and a writer queued (the remap of XMemMapPhysicalPages 9.1 + 2.9, the heap
+pass's look at holes 3.1, a ReadFile's kernel write 1.1); real holds alone 0.28 ms. The writers queue behind the
+refreshes' shared holds (7 ms a frame, the longest 6.9, mostly a wait for the `opened` mutex the faults take): std's
+lock lets no reader past a waiting writer. `VICTORY_GUARDS_POLL_US` (new, opus-researcher's, off): a taker alone
+polls with try_write before queueing. 138 (in-run A/B with the next one): it worked, fault waits 6.6 to 1.0-1.7 ms a
+frame, "in line after all" 0.3-1.4, at 12-14 ms a frame of polling; the frame did not move, -0.6 +-1.5 ms (phases
+3-22, draws as covariate). The title's faulting threads have slack: they wait on the submitting thread either way.
+Off. `VICTORY_GUARD_YIELD` (the refresh lets the shared lock go between runs while a writer waits) is in the tree,
+off and not measured: it can only move the same slack.
+
+`VICTORY_PRELUDE_AHEAD` (new, opus-innovator's, off): a list's prelude reset with the list, on whichever thread resets
+lists, so the submitting thread records it without the driver's allocator and list Reset (2.3 ms a frame in 133).
+138: -0.0 +-1.5 ms. Off.
+
 ### The 64-lane port in the game (`[w64port-1129]`, 125, 126)
 
 The port (`VICTORY_WAVE64_PORT=1`; VIctory-NVIDIA's 4f49709, 89cfae2, 64d4931, 8fc2254 and 4e533e7, ported by a
@@ -1779,8 +1841,28 @@ title memory by the CPU and no second copy in `send::take`. It would go where to
    output. `resend` (`memory.rs`) sends the CPU side as it is, and needs the same care.
 
 A pull is therefore safe only on pages that our copies never wrote and shaders were never declared to write,
-and that hold nothing landed. pullcount2 (in the next build) measures that share. a pull switch (not yet written) is written
-only if the share is large.
+and that hold nothing landed.
+
+**Measured: nothing to take (pullcount2, run 129-newdef, build 6bc39bb, the new NVIDIA defaults, the sunroom
+save).** Per frame, in a mid-run block:
+- 72.0 refreshes of the heap found 124.4 runs, 16.4 MB;
+- 0 MB of them were in pages our copies ever wrote: hazard 1 is empty for this heap;
+- all 16.4 MB were in pages shaders were ever declared to write, and those pages are 182 MB, the whole heap;
+- 0.3 runs (0.0 MB) were clear of all three.
+
+The title's skinning passes declare views of the whole heap, so every page of it has a declared shader write
+at some point, and the CPU side is needed for every page. No pull switch was written.
+
+**The other form, thought through and dropped:** keep the reference on the card instead of the CPU, and have
+the card compare the pulled title bytes with it and put in only the dwords that changed, in queue order, which
+needs no merge under writes. It fails on timing. The relay lands a flight's shader output into title memory
+on its own thread, at no fixed point in the card's queue. A copy the card makes when it runs a submission
+then reads either the title's old bytes or the landed ones, and cannot tell a landed byte from one the title
+wrote. A landed byte read as the title's would go over a later flight's output. Today's path reads title memory
+when the submission is prepared, under the same locks the landing takes, which is why it has no such race.
+
+**Learned on the way:** every refresh of the heap in 129 had its range taken whole before (72.0 of 72.0). So
+opus-researcher's walk of only the pages noted since then (reply 17) would apply to every one of them.
 
 ### Also tried today, no gain
 
@@ -1818,6 +1900,13 @@ R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked un
 ## Measured and not worth it
 
 - `VICTORY_MEMORY_FAULT_PAGES=16384` with the builder `[bvh3-1128]`: 700 MB more held, slower frames, the same blocks; most faults are addresses that lead nowhere.
+- A pull of the 174 MB heap's written pages by the card `[pull-1129]`: never written. Shaders are declared to write every page of the heap, so the CPU side's bytes are needed everywhere; the form with the reference on the card races the relay's landings.
+- `VICTORY_CARD_TOUCHED=1` `[joincl-1129]`: its own stage -2.7 ms, later stages +2.2, the frame +0.2 ±0.9.
+- `VICTORY_PRELUDE_AHEAD=1` (opus-innovator's, 138, `VICTORY_AB=20` with `VICTORY_GUARDS_POLL_US`, phases 3-22, draws
+  fit): a list's prelude is reset when the list is, not on the submitting thread. That thread's work -0.76 ±1.35 ms,
+  the frame account's "lists reset" +0.64 ±0.31 (the resets did move), the frame -0.04 ±1.47. It was sized at 2.3 ms
+  from 14 of 370 samples of 133's profile, inside the profiler's window, which inflates driver and kernel time:
+  size cuts from a timeline outside that window.
 
 ## What is next
 

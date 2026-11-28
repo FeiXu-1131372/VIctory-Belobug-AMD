@@ -1617,20 +1617,33 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    // (The spans: where "a copy's refresh: written pages asked" goes, run
+    // 130-tl's 6-10 ms a frame of it in none of its kernel calls or waits.)
+    let ahead = |j: &Journal| {
+        j.ahead.holds(first, last).then(|| {
+            let _reading = crate::timeline::span("written pages asked: notes read, asked ahead");
+            (j.ahead_asked, j.notes.range(first, last))
+        })
+    };
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
+        let mut step = crate::timeline::span("written pages asked: parts held to read");
         let held = j.notes.hold(shards_of(first, last), false);
+        step.next("written pages asked: notes read");
         (next_asking(), held.range(first, last))
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
-    if guarded && published(start, end) {
+    let known = guarded && {
+        let _looking = crate::timeline::span("written pages asked: bits looked at");
+        published(start, end)
+    };
+    if known {
         // (The frame allocator's journal's check: an asking all the same,
         // with nothing written.)
         if let Some(look) = crate::port_alloc::asking(start, end) {
@@ -1651,11 +1664,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
+    let holding = crate::timeline::span("written pages asked: range held");
     let _range = Asking::hold(first, last);
+    holding.end();
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     let mut guards_asked = false;
+    let mut step = crate::timeline::span("written pages asked: views looked at");
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
     let protected = guarded && light() && PROTECTED.any(first, last);
@@ -1664,7 +1680,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    step.next("written pages asked: the kernel asked");
+    let kernel = if refused { None } else { kernel_written(first, last) };
+    step.end();
+    let pages = match kernel {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -1673,7 +1692,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
+            let guarding_span = crate::timeline::span("written pages asked: guard blocks");
             let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            guarding_span.end();
             if written.is_none() && viewed {
                 // Not a view after all (other memory there now): forgotten as
                 // one, and the kernel asked as before.
@@ -1698,7 +1719,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             // The frame allocator's journal trusted (VICTORY_ALLOC_JOURNAL=1,
             // `crate::port_alloc`): the allocator's blocks that the guards
             // left open are told written by the journal, by their parts.
+            let journaling = crate::timeline::span("written pages asked: the allocator's journal");
             let journaled = crate::port_alloc::journaled(first, last);
+            journaling.end();
             if !journaled.is_empty() {
                 let whole = !parts_on();
                 pages.extend(journaled.into_iter().map(|(block, parts)| (block, if whole { WHOLE } else { parts })));
@@ -1723,25 +1746,32 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         // Renderer port #7: shared, the range's parts held for writing (the
         // range is held too: no other asking notes any of it meanwhile).
         let j = journal();
+        let mut step = crate::timeline::span("written pages asked: parts held to note");
         let mut held = j.notes.hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
+        step.next("written pages asked: noting");
         let now = next_asking();
         for &(page, parts) in &pages {
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
+        step.next("written pages asked: notes read");
         (now, held.range(first, last))
     } else {
+        let mut step = crate::timeline::span("written pages asked: the journal held to note");
         let mut j = journal_mut();
+        step.next("written pages asked: noting");
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
+        step.next("written pages asked: notes read");
         (now, j.notes.range(first, last))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
     if guards_asked && light() {
+        let _publishing = crate::timeline::span("written pages asked: published");
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
@@ -1938,9 +1968,15 @@ impl Claims {
     fn wait_for(blocks: &[usize]) -> Claims {
         debug_assert!(blocks.windows(2).all(|w| w[0] < w[1]));
         let mut spun = 0u64;
+        // (When the first wait began, for the timeline: spins and yields,
+        // which no recorded wait shows.)
+        #[cfg(feature = "diagnostics")]
+        let mut began = 0u64;
         for &block in blocks {
             let mut tries = 0u32;
             while !BUSY.try_set(block) {
+                #[cfg(feature = "diagnostics")]
+                claim_waiting(&mut began);
                 tries += 1;
                 spun += 1;
                 if tries < 64 {
@@ -1954,6 +1990,10 @@ impl Claims {
         if spun != 0 {
             port6_count(P6_CLAIM_SPINS, spun);
         }
+        // A span ("a block's claim waited for", kept from 20 µs on), the
+        // blocks asked for in `a` and the tries in `b`.
+        #[cfg(feature = "diagnostics")]
+        crate::timeline::span_from("a block's claim waited for", began, blocks.len() as u64, spun, 20);
         Claims(blocks.to_vec())
     }
 
@@ -2007,6 +2047,23 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     clean_memo_line(frames);
+    let polled: Vec<f64> = POLLED.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if polled.iter().any(|&v| v != 0.0) {
+        tracing::info!(
+            "the guards' lock alone per frame, polled for (VICTORY_GUARDS_POLL_US): had {:.1}, in line after all {:.1}, {:.2} ms polling",
+            polled[0],
+            polled[1],
+            polled[2] / 1e6,
+        );
+    }
+    let yielded: Vec<f64> = YIELDED.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if yielded[0] != 0.0 {
+        tracing::info!(
+            "refreshes that let the guards' lock go for a taker alone, per frame (VICTORY_GUARD_YIELD): {:.1}, {:.2} ms until they had it shared again",
+            yielded[0],
+            yielded[1] / 1e6,
+        );
+    }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -2343,8 +2400,12 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         }
         return (opened, waited);
     }
+    #[cfg(feature = "diagnostics")]
+    let behind = alone_behind();
     let g = guards_shared();
     let waited = began.elapsed();
+    #[cfg(feature = "diagnostics")]
+    alone_waited(behind);
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
     let mut views: Vec<usize> = vec![block];
     loop {
@@ -2557,7 +2618,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsAlone {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2849,11 +2911,265 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+#[track_caller]
+fn guards() -> GuardsAlone {
+    let line = std::panic::Location::caller().line();
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(_) => {
+            let _wanted = Wanted::now();
+            waited(3, || {
+                polled_alone().unwrap_or_else(|| queued_alone(line, || GUARDS.write().unwrap_or_else(|e| e.into_inner())))
+            })
+        }
+    };
+    GuardsAlone {
+        g,
+        #[cfg(feature = "diagnostics")]
+        since: alone_since(line),
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Takers of the guards' lock alone that wait for it now ([`guards`]), and
+/// how many have had it after waiting: what a refresh that holds the lock
+/// shared lets it go for ([`guard_yield`]).
+static ALONE_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ALONE_HAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A taker alone waiting ([`ALONE_WANTED`]) while it lives; when dropped,
+/// it has had the lock.
+struct Wanted;
+
+impl Wanted {
+    fn now() -> Wanted {
+        ALONE_WANTED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Wanted
+    }
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        ALONE_HAD.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ALONE_WANTED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// `VICTORY_GUARD_YIELD=1`: a refresh that guards blocks with the guards'
+/// lock shared ([`guard_shared`]) lets the lock go between runs of blocks
+/// while a taker of it alone waits ([`ALONE_WANTED`]), until one has had it
+/// (or for 2 ms at most), and then takes it shared again. Run 137: the
+/// refreshes' shared holds were 7.0 ms a frame, up to 6.9 ms at once (14
+/// VirtualProtect calls in one of 5.8 ms); the takers alone (a remap, the
+/// heap pass's look at holes, a file read) waited behind them, and 15 ms a
+/// frame of the title's write faults waited behind those (the standard
+/// library's lock lets no reader past a waiting writer). With this a taker
+/// alone waits for one run's protection at most. Each block is looked at
+/// with the lock held, as before, so one that a taker alone changed
+/// meanwhile is seen as it is now (left alone while the kernel writes it or
+/// its mapping changes). Doing the protections with no lock held at all
+/// cannot be had this way: a refresh would hold claims while it waits for
+/// the lock again to note them, and a fault holds the lock shared while it
+/// waits for a claim, so a writer waiting between them would close a
+/// circle. Off until measured; `VICTORY_AB` can turn it on and off.
+fn guard_yield() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARD_YIELD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_YIELD").is_some_and(|v| v == "1"))
+}
+
+/// Refreshes that let the lock go for a taker alone ([`guard_yield`]), and
+/// the nanoseconds they waited before taking it again; since the last frame
+/// line.
+static YIELDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`guard_yield`]'s letting go: `g` dropped while a taker alone waits, until
+/// one has had the lock (or 2 ms), then the lock shared again.
+fn let_alone_in(g: std::sync::RwLockReadGuard<'static, Guards>) -> std::sync::RwLockReadGuard<'static, Guards> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let had = ALONE_HAD.load(Acquire);
+    drop(g);
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    // (A taker in line has the lock before this can take it shared again; a
+    // taker that polls, `VICTORY_GUARDS_POLL_US`, is waited for here.)
+    while ALONE_WANTED.load(Acquire) != 0
+        && ALONE_HAD.load(Acquire) == had
+        && began.elapsed() < std::time::Duration::from_millis(2)
+    {
+        tries += 1;
+        if tries < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    let g = guards_timed_shared();
+    YIELDED[0].fetch_add(1, Relaxed);
+    YIELDED[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    g
+}
+
+/// `VICTORY_GUARDS_POLL_US=<µs>`: a taker of the guards' lock alone that
+/// cannot have it at once tries again for up to that long (spinning a
+/// little, then yielding) before it waits in line for it ([`guards`]).
+/// Waiting in line holds back every new taker of the lock shared until the
+/// one in line has had it (the standard library's lock lets no reader past
+/// a waiting writer): in run 133, 11.7 ms a frame of the title's write
+/// faults (5.5 waits a frame, `open_faulted`) waited behind a remap's wait
+/// for the lock alone (`title_memory_remapped`, the title's
+/// `XMemMapPhysicalPages`) while refreshes held it shared. A taker that
+/// polls is in nobody's way. Exclusion is as before; only who waits
+/// changes. Unset or 0: in line at once, as before. Off until measured.
+/// With `VICTORY_AB` naming it, its on phases poll for the value given, or
+/// for 2,000 µs.
+fn guards_poll() -> Option<std::time::Duration> {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| {
+        std::env::var("VICTORY_GUARDS_POLL_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARDS_POLL_US") {
+        return on.then(|| std::time::Duration::from_micros(if us == 0 { 2000 } else { us }));
+    }
+    (us != 0).then(|| std::time::Duration::from_micros(us))
+}
+
+/// Takers of the lock alone that polled ([`guards_poll`]): had it by
+/// polling, went in line after all, and the nanoseconds polled; since the
+/// last frame line ([`port_guard_line`]).
+static POLLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The lock alone, tried for again for [`guards_poll`]'s time; `None` if it
+/// was not had by then, or the switch is off.
+fn polled_alone() -> Option<std::sync::RwLockWriteGuard<'static, Guards>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let most = guards_poll()?;
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        let got = match GUARDS.try_write() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let spent = began.elapsed();
+        if got.is_some() || spent >= most {
+            // (No log here: a fault's handler may be the taker.)
+            POLLED[usize::from(got.is_none())].fetch_add(1, Relaxed);
+            POLLED[2].fetch_add(spent.as_nanos() as u64, Relaxed);
+            return got;
+        }
+        tries += 1;
+        if tries < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// [`GUARDS`] held alone, as [`guards`] gives it. With diagnostics, while the
+/// timeline runs, its hold is a span ("the guards held alone", the line of
+/// the code that took it in `a`, kept from 20 µs on), and a fault that waits
+/// for the lock shared meanwhile names it ([`alone_waited`]). Run 133: the
+/// title's write faults waited 14 ms a frame of its worker threads' time
+/// for the lock shared, and the takers of it alone are the suspects (a
+/// writer waiting makes new shared takers wait too).
+struct GuardsAlone {
+    g: std::sync::RwLockWriteGuard<'static, Guards>,
+    /// When the hold began ([`crate::timeline::ticks`]; 0: not recorded),
+    /// and the line of the code that took it.
+    #[cfg(feature = "diagnostics")]
+    since: (u64, u32),
+}
+
+impl std::ops::Deref for GuardsAlone {
+    type Target = Guards;
+
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for GuardsAlone {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for GuardsAlone {
+    fn drop(&mut self) {
+        ALONE_NOW.store(0, std::sync::atomic::Ordering::Relaxed);
+        crate::timeline::span_from("the guards held alone", self.since.0, u64::from(self.since.1), 0, 20);
+    }
+}
+
+/// The line of the code that holds [`GUARDS`] alone now, that took it alone
+/// last, and that waits to take it alone (0: none): for the timeline
+/// ([`GuardsAlone`], [`alone_waited`]).
+#[cfg(feature = "diagnostics")]
+static ALONE_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "diagnostics")]
+static ALONE_LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "diagnostics")]
+static ALONE_QUEUED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `wait`, for the lock alone, the code at `line` noted waiting meanwhile.
+#[cfg(feature = "diagnostics")]
+fn queued_alone<T>(line: u32, wait: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    ALONE_QUEUED.store(line, Relaxed);
+    let got = wait();
+    let _ = ALONE_QUEUED.compare_exchange(line, 0, Relaxed, Relaxed);
+    got
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn queued_alone<T>(_: u32, wait: impl FnOnce() -> T) -> T {
+    wait()
+}
+
+/// The lock was taken alone by the code at `line`: noted, and when.
+#[cfg(feature = "diagnostics")]
+fn alone_since(line: u32) -> (u64, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ALONE_LAST.store(line, Relaxed);
+    ALONE_NOW.store(line, Relaxed);
+    (if crate::timeline::on() { crate::timeline::ticks() } else { 0 }, line)
+}
+
+/// A claim is being waited for: when the wait began, if it had not.
+#[cfg(feature = "diagnostics")]
+fn claim_waiting(began: &mut u64) {
+    if *began == 0 && crate::timeline::on() {
+        *began = crate::timeline::ticks();
+    }
+}
+
+/// Before a fault waits for the lock shared: when ([`crate::timeline::ticks`];
+/// 0: not recorded), and the lines that held it alone (high half) and waited
+/// to take it alone (low half) then.
+#[cfg(feature = "diagnostics")]
+fn alone_behind() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::timeline::on() {
+        return (0, 0);
+    }
+    (crate::timeline::ticks(), (u64::from(ALONE_NOW.load(Relaxed)) << 32) | u64::from(ALONE_QUEUED.load(Relaxed)))
+}
+
+/// After a fault's wait for the lock shared, from [`alone_behind`]: a span
+/// ("a fault waited for the guards' lock", kept from 20 µs on) with
+/// [`alone_behind`]'s lines in `a`, and in `b` the line that took the lock
+/// alone last by the time the wait ended.
+#[cfg(feature = "diagnostics")]
+fn alone_waited((began, then): (u64, u64)) {
+    let last = u64::from(ALONE_LAST.load(std::sync::atomic::Ordering::Relaxed));
+    crate::timeline::span_from("a fault waited for the guards' lock", began, then, last, 20);
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3260,7 +3576,11 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
+    let mut g = guards_timed_shared();
+    // (The lock held shared, protections changed in it: what a taker of it
+    // alone waits behind, and the faults behind that one.)
+    let mut shared = crate::timeline::span("the guards held shared: a refresh guards blocks");
+    let yielding = guard_yield();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
@@ -3279,6 +3599,13 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         {
             protect_claimed(&g, from, to);
             run = None;
+        }
+        // `VICTORY_GUARD_YIELD`: between runs (no claim held), a taker of
+        // the lock alone that waits is let in.
+        if yielding && run.is_none() && ALONE_WANTED.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            shared.end();
+            g = let_alone_in(g);
+            shared = crate::timeline::span("the guards held shared: a refresh guards blocks");
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
@@ -3305,6 +3632,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
     if let Some((from, to)) = run {
         protect_claimed(&g, from, to);
     }
+    shared.end();
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
@@ -4163,7 +4491,8 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -4210,6 +4539,15 @@ pub(crate) fn install() {
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
+        // `VICTORY_READ_TRAP_LEN` (a diagnostic, `crate::readtrap`): a guard
+        // page of its own, whoever touched it; the system took the guard off,
+        // and the access goes on.
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+            && r.NumberParameters >= 2
+            && crate::readtrap::caught(r.ExceptionInformation[1], r.ExceptionInformation[0], r.ExceptionAddress as usize, ours.is_some())
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
