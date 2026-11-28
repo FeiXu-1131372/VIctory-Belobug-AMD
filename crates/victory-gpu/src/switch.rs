@@ -62,14 +62,23 @@ pub(crate) fn nvidia_card() -> bool {
 /// the submitting thread; together 8.9-10.5 fps in the room became 13-14.
 /// Port 1 is not among them: on NVIDIA it puts the title's view heap in the
 /// PC's memory, and the frame took twice as long. Untested on AMD, where
-/// none of this changes.
+/// none of this changes. `VICTORY_WC_NO_BACK` (shader writes into the
+/// title's write-combined memory, copies of 1 MiB and more, left on the card)
+/// joined after four A/B pairs on the RTX 5070 Ti, each in its favour: about
+/// +9 % (13.9 against 12.8 fps), the copies in the card's memory about 3 ms
+/// less a frame. `VICTORY_RESOURCE_WATCH` (the title's blocks of 1 MiB and
+/// more in write-watched memory; read in victory-hle's xmem) joined after two
+/// A/B pairs, both in its favour: 15.7 against 14.4 fps, the 20 MB buffer's
+/// whole copies (6 ms and 42 MB a frame) and its 21 MB a frame sent up gone.
 #[cfg(windows)]
-pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 5] = [
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 7] = [
     ("VICTORY_CARD_WINDOWS_MB", "4096"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_GUARD", "1"),
     ("VICTORY_PORT_JOURNAL", "1"),
+    ("VICTORY_WC_NO_BACK", "1"),
+    ("VICTORY_RESOURCE_WATCH", "1"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and

@@ -180,6 +180,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Write-combined: memory the title's CPU writes and does not read
+    // (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -336,6 +341,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    if let Some(user) = watched_block(size, layout.align()) {
+        return user;
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -358,6 +366,61 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// The header's second word for a block of [`watched_block`] (no alignment
+/// is this).
+const WATCHED: usize = usize::MAX;
+
+/// Whether the title's blocks of 1 MiB and more from [`XMemAllocDefault`]
+/// get write-watched reservations of their own instead of the host heap
+/// (`VICTORY_RESOURCE_WATCH=1`; off by default while it is measured).
+///
+/// Why: the host heap is not write-watched, so a host copy of such memory is
+/// taken whole at every refresh (`Shadow::update_free` in victory-gpu). Run
+/// 13-fastprof: one 21 MB committed buffer of the title's (0x2129a9c0000,
+/// the title's allocator hook handing on to this default) copied whole 1.9
+/// times a frame, 40.5 MB and 7.7 ms of the submitting thread, all of it
+/// sent up (droid-fable-expert's rank 2a). Write-watched, a refresh takes
+/// the pages written since the last one. The block stays the title's: it is
+/// handed out and freed here, with the header [`XMemFreeDefault`] reads.
+/// (A first try swapped in memory of our own for committed resources inside
+/// victory-gpu; the title then freed that through `XMemFree`: a crash.)
+fn resource_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On by default on NVIDIA (victory-gpu's NVIDIA_DEFAULTS); `VICTORY_RESOURCE_WATCH=0` turns it off.
+    *ON.get_or_init(|| victory_gpu::setting_or_nvidia("VICTORY_RESOURCE_WATCH").is_some_and(|v| v.trim() == "1"))
+}
+
+/// A block of `size` bytes aligned to `align` in a write-watched reservation
+/// of its own, its header holding the reservation's base and [`WATCHED`];
+/// `None` if [`resource_watch`] does not want it or the system refuses.
+fn watched_block(size: usize, align: usize) -> Option<*mut c_void> {
+    const LEAST: usize = 1 << 20;
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    if size < LEAST || !resource_watch() {
+        return None;
+    }
+    let total = size.checked_add(align)?.checked_add(HEADER)?;
+    // SAFETY: a fresh reservation, zeroed by the system.
+    let base = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            total,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
+    };
+    if base.is_null() {
+        return None;
+    }
+    let user = (base as usize + HEADER).next_multiple_of(align);
+    // SAFETY: `user - HEADER` is inside the reservation (`user >= base +
+    // HEADER`), and `user + size <= base + total`.
+    unsafe { (user as *mut u8).sub(HEADER).cast::<[usize; 2]>().write([base as usize, WATCHED]) };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title's blocks of 1 MiB and more in write-watched memory (VICTORY_RESOURCE_WATCH)"));
+    Some(user as *mut c_void)
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
@@ -372,6 +435,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        // A write-watched reservation of its own (`watched_block`): `size`
+        // holds its base.
+        if align == WATCHED {
+            VirtualFree(size as *mut c_void, 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),

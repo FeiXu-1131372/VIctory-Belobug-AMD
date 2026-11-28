@@ -50,6 +50,8 @@ pub(crate) struct Shadow {
     ranged: Mutex<[(usize, usize, u64); 2]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Its last "nothing new" (`crate::watch::clean_memo`).
+    clean: Mutex<Option<crate::watch::Clean>>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -94,6 +96,9 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
+    /// 0 not known yet, 1 no, 2 yes.
+    wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -448,6 +453,72 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     buffer
 }
+
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console; the GDK's read-back memory is cacheable).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner()).push((at as u64, (at + len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return;
+    }
+    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+}
+
+/// Whether all of `[start, start + len)` lies in one write-combined region.
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether what shaders write into card copies of write-combined title
+/// memory stays on the card and is not compared, fetched and merged into
+/// title memory (`VICTORY_WC_NO_BACK=1`; off by default while measured).
+///
+/// After VIctory-NVIDIA (trustno1-coder, 50c15a1 and 2f81d0c), which measured
+/// -5 ms a frame on an RTX 4070 SUPER: of what the world frame compared there,
+/// seven of the eight largest ranges (about 360 of 730 MB a frame) lie in
+/// the title's write-combined memory (protection 0x2404).
+///
+/// What it risks: the title's CPU reading what shaders wrote there reads
+/// older bytes (write-combined memory is what the CPU writes and the GPU
+/// reads; results the CPU reads go to cacheable memory); a page the CPU
+/// writes goes up whole and takes back shader bytes in the same page;
+/// another host copy of the same bytes does not see the shaders' writes.
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::or_nvidia("VICTORY_WC_NO_BACK").is_some_and(|v| v != "0"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card
+/// (`VICTORY_WC_NO_BACK_MIN_KB`, default 1024). With every copy left,
+/// VIctory-NVIDIA's cutscenes went near black (small results the title
+/// reads back, such as exposure, came back stale); the saving is in a few
+/// ranges of hundreds of MB.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024
+    })
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]).
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none; 4096 by default
@@ -3203,6 +3274,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
+            clean: Mutex::new(None),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3219,6 +3291,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            wc: AtomicU8::new(0),
             mapped: false,
             place: None,
         }
@@ -3249,9 +3322,37 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Write-combined title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK`): what shaders write stays on the card.
+        if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); found once.
+    fn write_combined(&self) -> bool {
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -3522,6 +3623,25 @@ impl Shadow {
             return 0;
         }
         put_changed(start + at, &was, title)
+    }
+
+    /// [`Shadow::relay_merge`] for title-memory range `[address, address + len)`.
+    /// Serializes against `Shadow::land_back` (which holds `merging.read()`
+    /// while mutating the snapshot) using the global `merging` -> `before`
+    /// lock order.
+    pub(crate) fn relay_merge_range(
+        &self,
+        address: usize,
+        len: usize,
+        now: &mut Vec<u8>,
+        title: &mut Vec<u8>,
+    ) -> usize {
+        let (from, to) = self.inside(address, len);
+        if from >= to {
+            return 0;
+        }
+        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        self.relay_merge(from, to - from, now, title)
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -4015,8 +4135,39 @@ impl Shadow {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
+        // `VICTORY_CLEAN_MEMO`: the last "nothing new", if it stands. (With
+        // `=2` the full check is made all the same, and gives the answer.)
+        let memo = crate::watch::clean_memo();
+        let mut remembered = false;
+        if memo != 0 {
+            let mut clean = self.clean.lock().unwrap_or_else(|e| e.into_inner());
+            remembered = clean.as_mut().is_some_and(|c| crate::watch::still_clean(c, from, to));
+            if remembered && memo == 1 {
+                crate::watch::memo_count(crate::watch::MEMO_HITS, 1);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return true;
+            }
+        }
+        let begun = (memo != 0).then(|| crate::watch::Clean::begin(from, to));
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let by = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        drop(copied);
+        let same = by.is_some();
+        if let Some(begun) = begun {
+            crate::watch::memo_count(crate::watch::MEMO_FULL, 1);
+            if remembered && !same {
+                crate::watch::memo_differs(from, to);
+            }
+            if let Some(by_ahead) = by {
+                crate::watch::memo_count(crate::watch::MEMO_KEPT, 1);
+                *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = Some(begun.found(by_ahead));
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5528,6 +5679,21 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     Some(shadow)
+}
+
+/// As [`by_address`], but backed directly by a CPU-mapped `shared_buffer`
+/// (not carded): shaders write where the CPU can read and merge as soon as
+/// the submission's fence completes, bypassing the GPU compare pass and the
+/// relay's copy-queue fetch (`VICTORY_BVH_SIZES_FENCE=1`).
+pub(crate) fn by_address_shared(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    let (buffer, data) = host.shared_buffer(len)?;
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address (shared)"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    Some(Arc::new(shadow))
 }
 
 /// Copies of title memory outside buffers, by (start, length).

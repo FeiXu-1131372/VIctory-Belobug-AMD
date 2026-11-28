@@ -61,6 +61,11 @@ pub(super) trait Work: Send {
     fn shows(&self) -> bool;
     /// Whether it is a submission.
     fn runs(&self) -> bool;
+    /// Whether this work asks the builder for structure sizes (`None` if
+    /// folded and still translating).
+    fn asks_sizes(&self) -> Option<bool> {
+        Some(false)
+    }
     /// Whether it stands for other work, which takes its place in the line
     /// once it is free to go ([`Work::unfold`]).
     fn folded(&self) -> bool {
@@ -124,6 +129,9 @@ struct State<W> {
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
     running: Option<usize>,
+    /// Earliest entry number currently popped/running on `victory-submit`
+    /// that may ask for structure sizes (or is being unfolded).
+    running_sizes: Option<u64>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -166,6 +174,7 @@ impl<W: Work> Lane<W> {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
+                running_sizes: None,
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -181,25 +190,29 @@ impl<W: Work> Lane<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
+    fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) -> u64 {
         state.presents += usize::from(what.shows());
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what, mark });
+        number
     }
 
-    /// Adds to the end of the line, and has it looked at.
-    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+    /// Adds to the end of the line, and has it looked at. Returns the entry
+    /// number of the last item pushed (or `state.next` if empty).
+    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) -> u64 {
         let what: Vec<W> = what.into_iter().collect();
         let mark = if what.iter().any(W::runs) { W::mark_now() } else { 0 };
         let mut state = self.lock();
+        let mut last = state.next;
         for what in what {
-            Self::put(&mut state, queue, what, mark);
+            last = Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+        last
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -251,6 +264,71 @@ impl<W: Work> Lane<W> {
         let mut state = self.lock();
         while state.presents > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until every submission before `before` that asks for structure
+    /// sizes has been sent to the host. Returns `false` if the line is idle
+    /// and `still_busy()` is false (a CPU-met wait stands ahead of it, so
+    /// waiting further would deadlock).
+    pub(super) fn wait_sizes(&self, before: u64, still_busy: impl Fn() -> bool) -> bool {
+        let mut probed: Option<u64> = None;
+        loop {
+            let pending: Vec<W::Ask> = {
+                let state = self.lock();
+                state
+                    .items
+                    .iter()
+                    .filter(|e| e.number < before && e.what.asks_sizes().is_none())
+                    .filter_map(|e| e.what.ask())
+                    .collect()
+            };
+            if !pending.is_empty() {
+                pending.iter().for_each(W::settle);
+                probed = None;
+                continue;
+            }
+            let mut state = self.lock();
+            if state
+                .items
+                .iter()
+                .any(|e| e.number < before && e.what.asks_sizes().is_none())
+            {
+                probed = None;
+                continue;
+            }
+            let waiting = state.running_sizes.is_some_and(|n| n < before)
+                || state
+                    .items
+                    .iter()
+                    .any(|e| e.number < before && e.what.asks_sizes() == Some(true));
+            if !waiting {
+                return true;
+            }
+            if state.running.is_none() && state.served >= state.asked {
+                if let Some(ticket) = probed
+                    && state.served >= ticket
+                {
+                    drop(state);
+                    if !still_busy() {
+                        return false;
+                    }
+                    let state = self.lock();
+                    let _ = self.moved.wait_timeout(state, Duration::from_millis(2));
+                    probed = None;
+                    continue;
+                }
+                state.asked += 1;
+                probed = Some(state.asked);
+                self.work.notify_one();
+            } else {
+                probed = None;
+            }
+            let (back, _) = self
+                .moved
+                .wait_timeout(state, Duration::from_millis(2))
+                .unwrap_or_else(|e| e.into_inner());
+            drop(back);
         }
     }
 
@@ -349,7 +427,7 @@ impl<W: Work> Lane<W> {
                 (first, true)
             }
         };
-        let mut entry = {
+        let (mut entry, mut sizes_num) = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return false;
@@ -357,8 +435,10 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
+            let sizes_num = (entry.what.folded() || entry.what.asks_sizes() != Some(false)).then_some(entry.number);
             state.running = Some(entry.queue);
-            entry
+            state.running_sizes = sizes_num;
+            (entry, sizes_num)
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (renderer port #7).
@@ -375,6 +455,7 @@ impl<W: Work> Lane<W> {
             // is found first).
             let mut state = self.lock();
             state.running = None;
+            state.running_sizes = None;
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
@@ -387,9 +468,16 @@ impl<W: Work> Lane<W> {
             let next = {
                 let mut state = self.lock();
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                at.and_then(|at| {
+                    let item = state.items.remove(at)?;
+                    let next_sizes = item.what.folded() || item.what.asks_sizes() != Some(false);
+                    if next_sizes {
+                        state.running_sizes = Some(state.running_sizes.map_or(item.number, |p| p.min(item.number)));
+                    }
+                    Some((at, item, next_sizes))
+                })
             };
-            let Some((at, next)) = next else {
+            let Some((at, next, next_sizes)) = next else {
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -398,9 +486,11 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 if free {
                     Self::unfold(&mut state, at, next);
+                    state.running_sizes = sizes_num;
                     continue;
                 }
                 state.items.insert(at, next);
+                state.running_sizes = sizes_num;
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -409,13 +499,18 @@ impl<W: Work> Lane<W> {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if next_sizes {
+                        sizes_num = Some(sizes_num.map_or(number, |p| p.min(number)));
+                    }
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    let mut state = self.lock();
+                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    state.running_sizes = sizes_num;
                     break;
                 }
             }
@@ -428,6 +523,7 @@ impl<W: Work> Lane<W> {
         {
             let mut state = self.lock();
             state.running = None;
+            state.running_sizes = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
         }
@@ -549,6 +645,19 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    fn asks_sizes(&self) -> Option<bool> {
+        match self {
+            Job::Lists(_, recordings) => recordings
+                .iter()
+                .all(|r| r.done())
+                .then(|| recordings.iter().any(|r| r.asks_sizes())),
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                Some(order.iter().any(|&i| crate::memory::list_asks_sizes(lists[i].host())))
+            }
+            _ => Some(false),
+        }
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -829,21 +938,51 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        let may_sizes = crate::memory::sizes_fence() && recordings.iter().any(|r| r.may_ask_sizes());
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        let entry_num = LANE.push(queue, [Job::Lists(queue, recordings.clone())]);
         room(before + 1);
+        if may_sizes {
+            let _waiting = crate::timeline::span("a submission waits for structure sizes");
+            recordings.iter().for_each(|r| r.wait());
+            if recordings.iter().any(|r| r.asks_sizes()) {
+                wait_and_land_sizes(entry_num);
+            }
+        }
         return;
     }
     let jobs = jobs_of(this, lists);
+    let has_sizes = crate::memory::sizes_fence() && jobs.iter().any(|j| j.asks_sizes() == Some(true));
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
-    LANE.push(queue, jobs);
+    let entry_num = LANE.push(queue, jobs);
     room(before + runs);
+    if has_sizes {
+        let _waiting = crate::timeline::span("a submission waits for structure sizes");
+        wait_and_land_sizes(entry_num);
+    }
+}
+
+/// Waits until the size-query submission at `entry_num` has been sent to the
+/// host and landed from its own GPU fence (`VICTORY_BVH_SIZES_FENCE=1`).
+fn wait_and_land_sizes(entry_num: u64) {
+    if LANE.wait_sizes(entry_num + 1, crate::host::flights_in_air) {
+        if let Some(host) = crate::host::host() {
+            host.land_sizes_now();
+        }
+    } else {
+        static STUCK: std::sync::Once = std::sync::Once::new();
+        STUCK.call_once(|| {
+            tracing::warn!(
+                "VICTORY_BVH_SIZES_FENCE=1: size-query submission stood at an unmet CPU wait; skipped wait to avoid deadlock"
+            );
+        });
+    }
 }
 
 /// Waits for room in the line, with `queued` submissions in it.
@@ -962,6 +1101,8 @@ mod tests {
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
+        /// As [`T::Slow`], flagged as asking for structure sizes.
+        SlowSizes(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
@@ -983,7 +1124,10 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::SlowSizes(..) | T::Group(..))
+        }
+        fn asks_sizes(&self) -> Option<bool> {
+            Some(matches!(self, T::SlowSizes(..)))
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1010,7 +1154,7 @@ mod tests {
                     }
                 }
                 T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
-                T::Slow(name, log, gate) => {
+                T::Slow(name, log, gate) | T::SlowSizes(name, log, gate) => {
                     let mut open = gate.0.lock().unwrap();
                     while !*open {
                         open = gate.1.wait(open).unwrap();
@@ -1037,7 +1181,7 @@ mod tests {
         }
         fn marked(&mut self, mark: u64) {
             let name = match self {
-                T::Run(name, _) | T::Slow(name, ..) => name.to_string(),
+                T::Run(name, _) | T::Slow(name, ..) | T::SlowSizes(name, ..) => name.to_string(),
                 T::Group(names, ..) => names.join("+"),
                 _ => "?".into(),
             };
@@ -1235,5 +1379,53 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// `wait_sizes(num + 1)` waits until the size-query submission at `num`
+    /// has run, without waiting for later submissions or `present` behind it.
+    #[test]
+    fn wait_sizes_waits_for_size_job_not_later_work() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let sizes_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let tail_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let sizes_num = lane.push(1, [T::SlowSizes("sizes", log.clone(), sizes_gate.clone())]);
+        lane.push(1, [T::Slow("tail", log.clone(), tail_gate.clone())]);
+        lane.push(1, [T::Present("present", log.clone())]);
+        let opener = {
+            let sizes_gate = sizes_gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                *sizes_gate.0.lock().unwrap() = true;
+                sizes_gate.1.notify_all();
+            })
+        };
+        assert!(lane.wait_sizes(sizes_num + 1, || false));
+        assert_eq!(*log.lock().unwrap(), ["sizes"]);
+        opener.join().unwrap();
+        *tail_gate.0.lock().unwrap() = true;
+        tail_gate.1.notify_all();
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["sizes", "tail", "present"]);
+    }
+
+    /// When a size-query submission stands behind an unmet CPU wait and no
+    /// GPU flights are in the air, `wait_sizes` returns `false` instead of
+    /// deadlocking the submitting thread.
+    #[test]
+    fn wait_sizes_bails_out_on_unmet_cpu_wait() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let f = fence();
+        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let num = lane.push(1, [T::Wait(f, 99), T::SlowSizes("blocked", log.clone(), gate)]);
+        assert!(!lane.wait_sizes(num + 1, || false));
+        assert!(log.lock().unwrap().is_empty());
+        crate::fence::set(f as This, 99);
+        lane.wake();
+        assert!(lane.wait_sizes(num + 1, || true));
+        assert_eq!(*log.lock().unwrap(), ["blocked"]);
     }
 }

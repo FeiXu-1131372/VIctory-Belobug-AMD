@@ -69,6 +69,12 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
+        // After the note is in, with its part (or the journal) still held:
+        // who reads the counter first and looks at the notes after it finds
+        // this one, or a counter that moved ([`still_clean`]).
+        if clean_memo() != 0 {
+            noted(page);
+        }
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -369,6 +375,7 @@ impl Ahead {
     }
 
     fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
+        ahead_changed();
         ranges.sort_unstable();
         self.most.clear();
         let mut most = 0;
@@ -380,11 +387,13 @@ impl Ahead {
     }
 
     fn clear(&mut self) {
+        ahead_changed();
         self.ranges.clear();
         self.most.clear();
     }
 
     fn take(&mut self) -> Vec<(usize, usize)> {
+        ahead_changed();
         self.most.clear();
         std::mem::take(&mut self.ranges)
     }
@@ -395,6 +404,175 @@ impl Ahead {
         let n = self.ranges.partition_point(|r| r.0 <= first);
         n > 0 && self.most[n - 1] >= last
     }
+}
+
+/// Whether a copy remembers its last "nothing new" ([`Clean`]) and answers
+/// from it while nothing was noted in its range and what it stood on holds
+/// (`VICTORY_CLEAN_MEMO=1`; `=2` also makes the full check every time, gives
+/// its answer, and counts where the two differ; off by default until
+/// measured).
+///
+/// A flush's ranges of one copy are one span, and its check walked the notes
+/// of every page ever written in it (they are never taken out): 10,008 of a
+/// frame's 11,568 refresh ranges in 42 flushes were found to copy nothing
+/// (run wcnoback, 20261128-182328, sunroom), and in profile fastprof2 the
+/// walk was 101 of the 160 samples in [`nothing_new`], the journal's lock 45.
+/// A copy bound in many draws of a submission came back in every flush.
+pub(crate) fn clean_memo() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CLEAN_MEMO").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Raised whenever an [`Ahead`] changes, [`Journal::ahead`] among them (with
+/// the journal held alone); the others raise it too, which only costs a
+/// remembered answer. While it is the same, the asking a "nothing new" stood
+/// on stands ([`still_clean`]).
+static AHEAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn ahead_changed() {
+    AHEAD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// With [`clean_memo`]: the notes made ([`Shard::note`]) in each stretch of
+/// `1 << NOTED_SHIFT` pages (1 MiB), the stretches folded onto
+/// [`NOTED_SLOTS`] counters. Their sum over a range only grows, and grows
+/// with every note in the range ([`noted_sum`]). 512 KiB.
+const NOTED_SHIFT: u32 = 4;
+const NOTED_SLOTS: usize = 1 << 16;
+static NOTED: [std::sync::atomic::AtomicU64; NOTED_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; NOTED_SLOTS];
+
+fn noted(page: usize) {
+    NOTED[(page >> NOTED_SHIFT) & (NOTED_SLOTS - 1)].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// The counters of [`NOTED`] over pages `[first, last)`, summed (a counter
+/// two stretches share counts twice: the sum still only grows).
+fn noted_sum(first: usize, last: usize) -> u64 {
+    use std::sync::atomic::Ordering::Acquire;
+    if first >= last {
+        return 0;
+    }
+    let (a, b) = (first >> NOTED_SHIFT, (last - 1) >> NOTED_SHIFT);
+    if b - a + 1 >= NOTED_SLOTS {
+        return NOTED.iter().map(|n| n.load(Acquire)).fold(0, u64::wrapping_add);
+    }
+    (a..=b).map(|s| NOTED[s & (NOTED_SLOTS - 1)].load(Acquire)).fold(0, u64::wrapping_add)
+}
+
+/// A copy's last "nothing new" ([`clean_memo`]): of title memory
+/// `[from, to)`, the sum of its pages' counters before it was found, the
+/// mark of the aheads then, and whether the asking that stood held the range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clean {
+    from: usize,
+    to: usize,
+    sum: u64,
+    ahead_gen: u64,
+    by_ahead: bool,
+}
+
+impl Clean {
+    /// Before a full check of `[from, to)`, ahead of anything it reads: the
+    /// mark, then the sum.
+    pub(crate) fn begin(from: usize, to: usize) -> Clean {
+        let ahead_gen = AHEAD_GEN.load(std::sync::atomic::Ordering::Acquire);
+        Clean { from, to, sum: noted_sum(from / PAGE, to.div_ceil(PAGE)), ahead_gen, by_ahead: false }
+    }
+
+    /// The full check found nothing new; `by_ahead`: the standing asking
+    /// held the range ([`nothing_new`]).
+    pub(crate) fn found(self, by_ahead: bool) -> Clean {
+        Clean { by_ahead, ..self }
+    }
+}
+
+/// Whether `memo`'s "nothing new" stands for `[start, end)`. What it stood on
+/// is looked at first, then the notes, as in [`nothing_new`] (an asking notes
+/// what it found before it publishes blocks or sets the ahead, and the
+/// published bits are set by a read-modify-write that this thread's look
+/// acquires):
+/// - the ahead unchanged since an answer the standing asking held, or the
+///   range's blocks published, or an ahead now that holds it;
+/// - then no note in the remembered range since it was found.
+///
+/// The copy's `copied` and `ranged` notes are not looked at: an answer that
+/// was true with them stays true while nothing is noted, as what they say
+/// is the copy's (a later `ranged` that no longer holds the range, or a page
+/// taken again at a lower number, only forgets what the copy holds). An ahead
+/// that now holds the remembered range becomes what the answer stands on.
+pub(crate) fn still_clean(memo: &mut Clean, start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start < memo.from || end > memo.to {
+        return false;
+    }
+    let (first, last) = (memo.from / PAGE, memo.to.div_ceil(PAGE));
+    if memo.by_ahead && AHEAD_GEN.load(Acquire) == memo.ahead_gen {
+        return noted_sum(first, last) == memo.sum;
+    }
+    if published(start, end) {
+        return noted_sum(first, last) == memo.sum;
+    }
+    let j = journal();
+    // (The journal's ahead changes only with the journal held alone: its
+    // mark read now is that ahead's, or a later other one's.)
+    let ahead_gen = AHEAD_GEN.load(Acquire);
+    let holds = j.ahead.holds(first, last);
+    if !holds && !j.ahead.holds(start / PAGE, end.div_ceil(PAGE)) {
+        return false;
+    }
+    let same = noted_sum(first, last) == memo.sum;
+    if same && holds {
+        memo.ahead_gen = ahead_gen;
+        memo.by_ahead = true;
+    }
+    same
+}
+
+/// Since the last frame line ([`clean_memo`]): answers from a remembered
+/// "nothing new", full checks, answers remembered, and (`=2`) remembered
+/// answers the full check did not give.
+static MEMO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) const MEMO_HITS: usize = 0;
+pub(crate) const MEMO_FULL: usize = 1;
+pub(crate) const MEMO_KEPT: usize = 2;
+pub(crate) const MEMO_DIFFER: usize = 3;
+
+pub(crate) fn memo_count(what: usize, n: u64) {
+    MEMO[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `=2`: a remembered "nothing new" of `[from, to)` that the full check did
+/// not give; the first few are named.
+pub(crate) fn memo_differs(from: usize, to: usize) {
+    memo_count(MEMO_DIFFER, 1);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            range = format_args!("{from:#x}+{:#x}", to - from),
+            "a remembered \"nothing new\" the full check did not give (VICTORY_CLEAN_MEMO=2)"
+        );
+    }
+}
+
+/// [`MEMO`]'s line of the frame lines, per frame.
+fn clean_memo_line(frames: f64) {
+    let n: Vec<f64> = MEMO.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if clean_memo() == 0 {
+        return;
+    }
+    tracing::info!(
+        "copies' remembered \"nothing new\" per frame (VICTORY_CLEAN_MEMO={}): {:.0} answered from it, {:.0} checked in full, \
+         {:.0} remembered; {:.1} remembered that the full check did not give (=2 looks)",
+        clean_memo(),
+        n[MEMO_HITS],
+        n[MEMO_FULL],
+        n[MEMO_KEPT],
+        n[MEMO_DIFFER],
+    );
 }
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -1517,8 +1695,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// by their bits: `Some`, with whether the submission's standing asking held
+/// the range (`false`: its blocks were known by their bits). `None` if
+/// something would have to be asked, or something is new.
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1527,14 +1707,14 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
+    let ahead = !known && j.ahead.holds(first, last);
+    if !known && !ahead {
+        return None;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    let taken = first.checked_sub(base).and_then(|from| copied.get(from..last - base))?;
+    ((ranged != 0 || taken.iter().all(|&at| at != 0))
+        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged)))
+    .then_some(ahead)
 }
 
 impl Tracked {
@@ -1769,6 +1949,7 @@ fn port6_count(what: usize, n: u64) {
 
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    clean_memo_line(frames);
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -3810,6 +3991,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

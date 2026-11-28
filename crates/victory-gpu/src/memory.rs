@@ -375,7 +375,12 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            let made = if sizes_fence() {
+                crate::shadow::by_address_shared(start, PAGE)
+            } else {
+                crate::shadow::by_address(start, PAGE)
+            };
+            if let Some(shadow) = made
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
@@ -766,6 +771,34 @@ impl Memory {
         }
     }
 
+    /// Notes the small title buffer `[start, start + len)` written by a size
+    /// query so the submitting thread can land it directly once the flight's
+    /// GPU fence completes (`VICTORY_BVH_SIZES_FENCE=1`).
+    fn record_size_target(&mut self, list: &HostList, start: u64, len: u64) {
+        if list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize) {
+            self.small(list, start, len);
+        }
+        let mut at = start;
+        while at < start + len {
+            let page = at / PAGE;
+            let n = ((page + 1) * PAGE).min(start + len) - at;
+            if let Some(k) = self.copy_of(page) {
+                if self.pages.contains_key(&page) {
+                    static SHADOWED: std::sync::Once = std::sync::Once::new();
+                    SHADOWED.call_once(|| {
+                        tracing::warn!(
+                            page = format_args!("{:#x}", page * PAGE),
+                            "VICTORY_BVH_SIZES_FENCE=1: a size-query page is mapped in an arena instead of a window"
+                        );
+                    });
+                } else {
+                    list.defer_size_target(&self.copies[k], at as usize, n as usize);
+                }
+            }
+            at += n;
+        }
+    }
+
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
@@ -842,6 +875,21 @@ const SIZES: usize = usize::MAX - (9 << 33);
 fn sizes_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submission that asks for structure sizes uses a non-carded
+/// shared window and waits on its own flight's GPU fence at
+/// `ExecuteCommandLists` before returning, merging only the small size buffer
+/// directly into title memory (`VICTORY_BVH_SIZES_FENCE=1`; off by default).
+/// Does not stall `victory-submit` or wait for `relay_worker`'s carded merges.
+pub(crate) fn sizes_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_FENCE").is_some_and(|v| v == "1"))
+}
+
+/// Whether `list` asks the builder for structure sizes.
+pub(crate) fn list_asks_sizes(list: &HostList) -> bool {
+    list.used(SIZES)
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -948,8 +996,16 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    if builds && (sizes_wait() || sizes_fence()) && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+        if sizes_fence()
+            && use_ == (Use::Builds { back: true })
+            && let Some(&at) = written.first()
+            && let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            && len <= BACK
+        {
+            m.record_size_target(list, start, len);
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;

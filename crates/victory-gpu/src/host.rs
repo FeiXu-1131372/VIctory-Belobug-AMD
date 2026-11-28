@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2466,6 +2466,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Small title-memory ranges written by structure-size queries
+    /// (`VICTORY_BVH_SIZES_FENCE=1`): landed early on the submitting thread
+    /// once the flight's GPU fence completes.
+    size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 impl Deferred {
@@ -2808,6 +2812,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Small structure-size query ranges to land early on the flight's fence.
+    size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -2882,6 +2888,40 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether any flights are still in the air or being landed by the relay.
+pub(crate) fn flights_in_air() -> bool {
+    let line = line();
+    !line.line.is_empty() || line.settling
+}
+
+/// A submitted flight whose small structure-size target buffers must land on
+/// its own GPU fence (`VICTORY_BVH_SIZES_FENCE=1`).
+struct SizeFlight {
+    fence: u64,
+    targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+}
+
+/// Flights with pending structure-size targets, pushed on `victory-submit`
+/// and drained by `Host::land_sizes_now`.
+static SIZE_FLIGHTS: Mutex<Vec<SizeFlight>> = Mutex::new(Vec::new());
+
+/// Serializes `Host::land_sizes_now` across callers so a second caller cannot
+/// return before the first finishes waiting on and merging drained flights.
+static SIZE_LAND_LOCK: Mutex<()> = Mutex::new(());
+
+/// Since startup: size waits, fence-wait us, merge us, bytes landed.
+static SIZE_LAND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Owned Win32 event closed when its owning thread exits.
+struct OwnedEvent(HANDLE);
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: owned event handle from `CreateEventW`.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -3302,6 +3342,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    // Do not fold later passes behind a size-query submission so its GPU
+    // fence signals right after the query finishes (`VICTORY_BVH_SIZES_FENCE=1`).
+    if crate::memory::sizes_fence() && ahead.iter().any(|l| crate::memory::list_asks_sizes(l)) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -5421,7 +5466,8 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let size_targets = sent.size_targets;
+        let (fence_val, most) = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
             join_ranges(
@@ -5433,9 +5479,10 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            let fence_val = *target;
             items.push(Late::Run(Flight {
                 number: sent.number,
-                fence: *target,
+                fence: fence_val,
                 lists,
                 order,
                 card: sent.card,
@@ -5444,8 +5491,14 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            (fence_val, *flying >= late_most())
         };
+        if crate::memory::sizes_fence() && !size_targets.is_empty() {
+            SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).push(SizeFlight {
+                fence: fence_val,
+                targets: size_targets,
+            });
+        }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
@@ -5463,6 +5516,100 @@ impl Host {
         drop(submitted);
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
+    }
+
+    /// Waits on the calling thread only for pending structure-size flight
+    /// fence(s) and merges their small non-carded target buffers directly
+    /// into title memory (`VICTORY_BVH_SIZES_FENCE=1`).
+    ///
+    /// Updating each shadow's `before` snapshot inside
+    /// `Shadow::relay_merge_range` ensures `relay_worker` later sees no diff
+    /// for those bytes and never overwrites subsequent CPU writes.
+    pub(crate) fn land_sizes_now(&self) {
+        let _landing_sizes = SIZE_LAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flights = {
+            let mut pending = SIZE_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let Some(max_fence) = flights.iter().map(|f| f.fence).max() else {
+            return;
+        };
+        let any_carded = flights.iter().any(|f| f.targets.iter().any(|(s, _, _)| s.carded()));
+        if !relay() || any_carded {
+            if any_carded {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "VICTORY_BVH_SIZES_FENCE=1: a size-query target is carded; falling back to relay wait"
+                    );
+                });
+            }
+            if relay() {
+                relay_wait(WHY_READ, |line| {
+                    !line.settling
+                        && !line
+                            .line
+                            .iter()
+                            .any(|item| matches!(item, Late::Run(f) if f.fence <= max_fence))
+                });
+            } else {
+                let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                self.settle(&mut submitted, WHY_READ);
+            }
+            return;
+        }
+        let wait_began = std::time::Instant::now();
+        // SAFETY: plain fence query; wait uses a thread-local event so it
+        // never contends with `self.submitted` or `self.event`.
+        if unsafe { self.fence.GetCompletedValue() } < max_fence {
+            thread_local! {
+                static EVENT: std::cell::OnceCell<Option<OwnedEvent>> = const { std::cell::OnceCell::new() };
+            }
+            let waited = EVENT.with(|cell| {
+                let event = cell
+                    .get_or_init(|| unsafe { CreateEventW(None, false, false, None) }.ok().map(OwnedEvent))
+                    .as_ref()?;
+                unsafe {
+                    self.fence.SetEventOnCompletion(max_fence, event.0).ok()?;
+                    WaitForSingleObject(event.0, INFINITE);
+                }
+                Some(())
+            });
+            if waited.is_none() {
+                while unsafe { self.fence.GetCompletedValue() } < max_fence {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let fence_us = wait_began.elapsed().as_micros() as u64;
+        let merge_began = std::time::Instant::now();
+        let (mut now, mut title) = (Vec::new(), Vec::new());
+        let mut merged = 0usize;
+        for flight in flights {
+            for (shadow, address, len) in flight.targets {
+                merged += shadow.relay_merge_range(address, len, &mut now, &mut title);
+            }
+        }
+        let merge_us = merge_began.elapsed().as_micros() as u64;
+        let n = SIZE_LAND_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let total_wait_us = SIZE_LAND_STATS[1].fetch_add(fence_us, Ordering::Relaxed) + fence_us;
+        let total_merge_us = SIZE_LAND_STATS[2].fetch_add(merge_us, Ordering::Relaxed) + merge_us;
+        let total_bytes = SIZE_LAND_STATS[3].fetch_add(merged as u64, Ordering::Relaxed) + merged as u64;
+        if n.is_power_of_two() || n.is_multiple_of(100) {
+            tracing::info!(
+                n,
+                frame = crate::frame::current(),
+                fence_ms = format_args!("{:.2}", fence_us as f64 / 1000.0),
+                avg_fence_ms = format_args!("{:.2}", total_wait_us as f64 / 1000.0 / n as f64),
+                avg_merge_us = total_merge_us / n,
+                merged,
+                total_bytes,
+                "VICTORY_BVH_SIZES_FENCE=1: landed structure sizes on flight fence"
+            );
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6003,6 +6150,19 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            let mut size_targets: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            if crate::memory::sizes_fence() {
+                for list in runs {
+                    for (shadow, at, len) in &list.deferred().size_targets {
+                        if !size_targets
+                            .iter()
+                            .any(|(s, a, l)| std::sync::Arc::ptr_eq(s, shadow) && *a == *at && *l == *len)
+                        {
+                            size_targets.push((shadow.clone(), *at, *len));
+                        }
+                    }
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -6014,6 +6174,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                size_targets,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -7252,6 +7413,24 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Notes a small structure-size target written by this list so it can be
+    /// landed directly on the flight's GPU fence (`VICTORY_BVH_SIZES_FENCE=1`).
+    pub(crate) fn defer_size_target(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let mut deferred = self.deferred();
+        if !deferred
+            .size_targets
+            .iter()
+            .any(|(s, a, l)| std::sync::Arc::ptr_eq(s, shadow) && *a == address && *l == len)
+        {
+            deferred.size_targets.push((shadow.clone(), address, len));
         }
     }
 

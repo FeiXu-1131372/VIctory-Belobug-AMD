@@ -1133,6 +1133,97 @@ view of 28-win4096 13.9. Faster on average and less steady. 32-combo (the same p
 71 ms, 13.3-14.9, +-8.4 %, picture as without (the known sun blocks). A/B/A/B against a same-hour
 baseline queued (33 to 36).
 
+### Cold, not the defaults; and what VIctory-NVIDIA turns on that we don't (`[defaults-1128]`, reading only)
+
+37-defaults (the NVIDIA defaults, no switches) read 4 fps with a black picture: the 16:15 and 16:32 builds were
+not warmed (`victory warm --used`), 1,325-1,402 pipelines were being made through the room, and draws without
+a pipeline are dropped (the research assistant's reading). Not a measurement of the defaults; to be run again
+warm. 38-reswatch crashed at start: the first `VICTORY_RESOURCE_WATCH` swapped our own memory in for the
+title's block, and the title freed it through `XMemFree` (`XMemFreeDefault` read the missing header at
+base-0x10, victory.exe+0x15c39c). Reworked: the watched block is now handed out and freed inside
+`XMemAllocDefault`/`XMemFreeDefault` with its own header. Not built yet.
+
+VIctory-NVIDIA (trustno1-coder, F:\Dev\gh-victory-nvidia at 8fc2254; README: RTX 5070 12 GB, Ryzen 7 9800X3D,
+Series X, 2560x1440, DLSS Quality, release build: 26-30 fps in the opening rooms). Its launcher
+(`scripts\play-foxhound.ps1`) turns on, beside what ours does:
+- switches our code has but our launcher leaves off: `VICTORY_TEXTURE_POOL=1`, `VICTORY_RIPE_BLOCKS=0`,
+  `VICTORY_TEXTURE_CATCHUP=0`, `VICTORY_TEXTURE_STAGE_MS=16`, `VICTORY_LEVELS_ON_DEMAND=0`,
+  `VICTORY_SHOW_NEW_LATER=1`, `VICTORY_POOL_SMALL=0`, `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`,
+  `VICTORY_SYNC_FINE=1`, `VICTORY_PIPELINE_BOOK=1`, `VICTORY_CARD_BUFFERS_MIN_KB=64` (now our NVIDIA default),
+  `VICTORY_WC_NO_BACK=1` with `_MIN_KB=1024` (ported here, not yet measured);
+- switches only it has: `VICTORY_HEAP_SYNC_FIRST=1` and `VICTORY_HEAP_SYNC_AT_SUBMIT=1` (the heaps' round
+  begins earlier / at the title's submit; 2.7-5.8 ms a frame of waiting in their run), `VICTORY_SOFT_VIEWS=copies`,
+  `VICTORY_EARLY_DEPTH=1`, `VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298` (two water light programs,
+  about 15 ms of the card on water), `VICTORY_PRELUDE_UPLOADS=1`, `VICTORY_TABLED_REREAD=1`,
+  `VICTORY_QUEUE_HOST_TEXTURES=0`.
+It runs the release build; all our measurements are of `target\diag` (diagnostics counters on). Next, when the
+PC is ours: a warm release run of ours against a warm diag run; then one run with the eleven switches we
+already have; then, measured one at a time, ports of the heap-sync pair, early depth and the leave-out.
+
+### Stuck status-line scripts, not the defaults (`[defaults3-1128]`, `[split-1128]`)
+
+42-defaults (warm) read 3.8 fps, near black. From 16:24 to 18:03, thirteen PowerShell processes running the
+Factory Droid status line (`~\.factory\statusline.ps1`) each held a core (about 5,000 CPU-seconds each); they
+were stopped at 18:03 and the research assistant now stops any older than 90 s. The same build afterwards:
+46-handset (defaults off, the five by hand) 13.62, 47-off (no defaults) 9.87, 48-defaults3 14.53, all with
+right pictures. So 37 and 42 measured the machine, not the defaults. A second, unexplained slowdown of about
+15 % for every setting from about 18:35 on (memory was not it: 22 GB of RAM free in fast and slow runs alike,
+0 pages a second): read figures only against same-time references.
+
+### `VICTORY_WC_NO_BACK` (`[wcnoback-1128]`, A/B 44/48, 50-53): +9 %, now an NVIDIA default
+
+After VIctory-NVIDIA (trustno1-coder 50c15a1/2f81d0c), ported to `shadow.rs` (`gpu_writes`): shader writes into
+card copies of 1 MiB and more of the title's write-combined memory (allocated with protection 0x400 through
+`XMemAlloc`, recorded in `xmem.rs`) are not compared, fetched or merged back. Pairs, with against without:
+16.33/14.53, 12.68/12.33, 15.14/13.20: the same way every time, means 13.91 against 12.77 for 50-53 (+9 %).
+Copies in the card's memory about 3 ms less a frame, copying back 47 to 21 MB a frame. Pictures right. Added to
+`NVIDIA_DEFAULTS` (`switch.rs`); `VICTORY_WC_NO_BACK=0` turns it off. Untested on AMD, where it stays off.
+
+### The eleven switches of VIctory-NVIDIA's launcher (`[eleven-1128]`): nothing
+
+45-eleven (the defaults + the eleven listed above) 14.47 against 48-defaults3 14.53. Dropped.
+
+### Mesh launch (`[meshlaunch-1128]`, 49, 54 against 55): neutral on speed
+
+fxceless's `VICTORY_MESH_LAUNCH`, ported by a subagent (`launch.rs`, `launch.hlsl` compiled by `build.rs` with
+the Windows SDK's dxc to `as_6_6`): our amplification stage reads each indirect mesh record on the card and
+bounds it there. 49 read 10.77 cold: its mesh pipelines (with our stage) were being made (38 to 5) through the
+room; a warm before does not make them, the run does, and they are kept. Warm: 54 15.12 against 55-def 15.08 of
+the same build. The card is not the wall now (about 45-54 % busy), so taking work off our thread onto the card
+gains nothing yet. Pictures right. Left off; to be tried again when the submitting thread is faster.
+
+### The structure builder and Fix 1b (`[bvh-1128]`, 56, 57): the fence did not act
+
+Neon-helper-xhigh's Fix 1b (`VICTORY_BVH_SIZES_FENCE=1`: land the structure sizes on the size query's own fence
+before the next submission). 57 (builder + fence + trace) logged once "size-query submission stood at an unmet
+CPU wait; skipped wait to avoid deadlock" and never "landed structure sizes on flight fence"; pages with no
+copy 202-276 a frame, as without. The sun blocks stay. 56 (builder, no fence) is not comparable: at 6.6 fps the
+scripted turn and walk did not land and it measured the window, not the room. With the builder on, the card
+timing reads 0.0 on the GPU in 57 (85-111 ms in 56): to be checked. Sent back to Neon.
+
+### `VICTORY_RESOURCE_WATCH` (`[rw-1128]`, A/B 58-61): +9 %, now an NVIDIA default
+
+droid-fable-expert's rank 2a, and opus-researcher's rank 1 independently (its `WATCH_OWN`, which aimed at the
+same buffer): the title's blocks of 1 MiB and more from `XMemAllocDefault` get write-watched reservations
+(`xmem.rs`, handed out and freed there with their own header). The buffer `+0x1412200` (21 MB, memory 0x20000)
+was copied whole twice a frame (42 MB, 6.2 ms) and sent up whole (21 MB a frame); with the switch the whole
+copy is gone and 0 MB goes up (it is still fetched, 21.5 MB). Pairs: 16.03/14.36, 15.40/14.53; means 15.72
+against 14.45 (+9 %). Flights' writes about 3 ms less in both pairs. Pictures right. Added to `NVIDIA_DEFAULTS`
+(read in victory-hle through `victory_gpu::setting_or_nvidia`); `VICTORY_RESOURCE_WATCH=0` turns it off.
+Untested on AMD.
+
+### Where the submitting thread's 55 ms go (opus-researcher, reading only)
+
+Its reply is kept outside the repo. The thread works about 55 ms a
+frame in about 16 preparings (29 submissions, 13 joined): refreshes 18.4 (42 flushes of 11,568 ranges, 10,008
+known to copy nothing; their re-checks about 3-5 ms, each check wakes the wide threads under port 6), copies in
+the card's memory 13.3, the lists' copies and fills 5.9 and the rest 5.4, asking the write watch 4.1, title bytes
+under flights' writes 3.4, planning 2.6, sending 1.6. "Copying back" is the relay thread's, not this one's. Every
+small fix together reaches about 43-46 ms; under 25 needs the preparing split into an unordered stage (other
+threads, one submission ahead) and the ordered commit. Asked: a patch for remembered clean answers
+(`VICTORY_CLEAN_MEMO`) and a design for the split in measurable slices. Free runs queued: `VICTORY_WIDE_SPIN`
+50 and 200, `VICTORY_JOIN_PARTS=16`.
+
 ## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
 
 Fast sunroom path, 14:18 build, world frames of 500+ draws:

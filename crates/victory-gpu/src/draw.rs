@@ -3285,9 +3285,31 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    let p = crate::pipeline::host_pipeline(self.pipeline as This);
+                    match p.and_then(|p| Some((p, p.launch.as_ref()?))) {
+                        // With the launch stage (`VICTORY_MESH_LAUNCH`) the
+                        // count goes to it as a root constant (`crate::launch`).
+                        Some((_, launch)) if crate::launch::now() => {
+                            crate::launch::record(list, &l6, launch.roots, crate::launch::Launch::Direct(x));
+                        }
+                        // The phase without (`VICTORY_MESH_LAUNCH=alt`): the
+                        // same pipeline without the stage.
+                        Some((p, launch)) => {
+                            if let Some(plain) = launch.plain() {
+                                // SAFETY: an open list and a live pipeline of
+                                // the same root signature; everything set.
+                                unsafe {
+                                    list.list.SetPipelineState(plain);
+                                    l6.DispatchMesh(x.min(65_535), 1, 1);
+                                }
+                                self.host_pipeline = plain.as_raw() as usize;
+                                list.bind_pipeline(&p.name, plain, &p.root);
+                            }
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) },
+                    }
+                    self.drew(list, p);
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -4128,6 +4150,50 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // One mesh record without a count, of a pipeline with the launch
+        // stage (`VICTORY_MESH_LAUNCH`): the draw reads it itself
+        // (`crate::launch`), with no clamp of ours and no wait before it.
+        // (After fxceless/VIctory-fork b1d777a.)
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+            && crate::launch::now()
+        {
+            let offset = args.offset(arguments);
+            // What the clamp refuses (`crate::indirect::validate_layout`).
+            if stride < 12 || !stride.is_multiple_of(4) || !offset.is_multiple_of(4) {
+                why("not bounded (arguments not 4-byte aligned)");
+                return false;
+            }
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() else {
+                why("no mesh dispatch on this list");
+                return false;
+            };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let launched = crate::launch::record(list, &l6, launch.roots, crate::launch::Launch::Record(record));
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            self.drew(list, Some(p));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4228,6 +4294,24 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call of a pipeline with the launch stage that the stage
+        // does not take (a count buffer, more than one record, or
+        // `VICTORY_MESH_LAUNCH=alt`'s phase without): the same pipeline
+        // without the stage, behind the clamp as before.
+        if kind == MESH
+            && let Some(launch) = &p.launch
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature.
+            unsafe { list.list.SetPipelineState(plain) };
+            self.host_pipeline = plain.as_raw() as usize;
+            list.bind_pipeline(&p.name, plain, &p.root);
+            crate::launch::clamped();
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

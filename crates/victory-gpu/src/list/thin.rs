@@ -66,6 +66,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Whether the currently bound pipeline on this recording is a builder shader.
+    builder_bound: bool,
 }
 
 impl Drop for Front {
@@ -84,6 +86,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.builder_bound = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -92,6 +95,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.builder_bound = crate::pipeline::is_builder(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -99,6 +103,15 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op == Plain::SET_PIPELINE as u64 {
+            self.builder_bound = args.first().copied().is_some_and(|p| crate::pipeline::is_builder(p as This));
+        } else if (op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64)
+            && self.builder_bound
+            && matches!(args, [1, 1, 1, ..])
+            && let Some(recording) = &self.recording
+        {
+            recording.may_ask_sizes.store(true, Release);
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -183,6 +196,12 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Set synchronously on the recording thread if a builder 1x1x1 dispatch
+    /// was recorded, so `behind::submit` skips waiting on non-builder lists.
+    may_ask_sizes: AtomicBool,
+    /// Whether the translated list asked the builder for structure sizes
+    /// (valid once `done` is set).
+    asks_sizes: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
 }
@@ -208,6 +227,8 @@ impl Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            may_ask_sizes: AtomicBool::new(false),
+            asks_sizes: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
         }
@@ -215,6 +236,18 @@ impl Recording {
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Whether the recording may contain a structure-size query (set on the
+    /// title thread before submission).
+    pub(crate) fn may_ask_sizes(&self) -> bool {
+        self.may_ask_sizes.load(Acquire)
+    }
+
+    /// Whether the translated list asked for structure sizes (check after
+    /// [`Recording::done`]).
+    pub(crate) fn asks_sizes(&self) -> bool {
+        self.asks_sizes.load(Acquire)
     }
 
     /// Waits until it is translated.
@@ -256,6 +289,8 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let asks = super::host_list(back).is_some_and(crate::memory::list_asks_sizes);
+                self.asks_sizes.store(asks, Release);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);

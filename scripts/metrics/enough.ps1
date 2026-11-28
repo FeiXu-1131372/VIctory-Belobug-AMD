@@ -66,7 +66,8 @@ function Measure-Run {
             $m = $frameRe.Match($colour.Replace($line, ''))
             if (-not $m.Success -or [int]$m.Groups['draws'].Value -lt 500) { continue }
             $t = [datetime]::Parse($m.Groups['t'].Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
-            if ($t -ge $from) { $readings += [pscustomobject]@{ fps = [double]$m.Groups['fps'].Value; ms = [double]$m.Groups['ms'].Value } }
+            $made = [regex]::Match($line, '\((\d+) being made\)')
+            if ($t -ge $from) { $readings += [pscustomobject]@{ fps = [double]$m.Groups['fps'].Value; ms = [double]$m.Groups['ms'].Value; made = $(if ($made.Success) { [int]$made.Groups[1].Value } else { 0 }) } }
         }
     }
     $used = @($readings | Select-Object -Skip 1)
@@ -78,6 +79,9 @@ function Measure-Run {
         $t = if ($tTable.ContainsKey($fps.Count - 1)) { $tTable[$fps.Count - 1] } else { 2.1 }
         $half = 100 * $t * $sd / [Math]::Sqrt($fps.Count) / $mean
         $r.fps = [Math]::Round($mean, 2)
+        # Pipelines still being made while it measured: a cold run (a new build or
+        # driver not warmed), slower than a warm one and not comparable with it.
+        $r.being_made = [int](($used | ForEach-Object made) | Measure-Object -Average).Average
         $r.ms = [Math]::Round((($used | ForEach-Object ms) | Measure-Object -Average).Average, 1)
         $r.low = [Math]::Round(($fps | Measure-Object -Minimum).Minimum, 1)
         $r.high = [Math]::Round(($fps | Measure-Object -Maximum).Maximum, 1)
@@ -92,7 +96,8 @@ function Measure-Run {
 function Say($r) {
     if (-not $r.place) { return 'not at the measured place (blocks, or world) yet: no readings' }
     if ($r.used -lt 2) { return "$($r.readings) reading(s) since '$($r.place)' (the first is left out): not enough yet, about $(5 * (3 - $r.used)) s more" }
-    $head = "$($r.fps) fps ($($r.ms) ms a frame) from $($r.used) readings since '$($r.place)', $($r.low) to $($r.high), mean within +-$($r.within_pct) %"
+    $cold = if ($r.being_made -ge 100) { "COLD, $($r.being_made) pipelines still being made (warm the build first; not comparable with warm runs): " } else { '' }
+    $head = "$cold$($r.fps) fps ($($r.ms) ms a frame) from $($r.used) readings since '$($r.place)', $($r.low) to $($r.high), mean within +-$($r.within_pct) %"
     $finer = "for +-5 % (a 10 % change) about $([Math]::Max(3, $r.for_5pct)) readings, $(5 * [Math]::Max(3, $r.for_5pct) + 5) s in the place [EST]"
     if ($r.enough) { "$head`: enough for a 20 % change; $finer" }
     else { "$head`: not enough yet (3 readings and +-$Within % wanted); $finer" }

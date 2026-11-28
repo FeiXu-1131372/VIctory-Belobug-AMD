@@ -60,6 +60,12 @@ param(
     # that saves does not change where every later scene starts.
     [string]$Saves = '',
     [string]$Allowed = 'F:\Dev\victory-data\runs-allowed',
+    # The free commit run.ps1 asks before it starts (its own default is 40 GB).
+    # Scene runs on 28 Nov peaked at 30.3 GB private and left at least 8.2 GB
+    # to commit when started with about 40 GB free (comboB2, baseA2, 1c8b), so
+    # 35 leaves about 3 GB at the worst peak seen. Back to 40 if a run dies of
+    # commit.
+    [double]$MinFreeCommitGB = 35,
     [switch]$Check
 )
 
@@ -172,7 +178,8 @@ $runErr = Join-Path $dir 'run.err.txt'
 # One argument per switch: Start-Process joins them, so each is quoted.
 $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$runPs1`"",
     '-Exe', "`"$Exe`"", '-Label', $Label, '-Scene', $name, '-Console', $console, '-Build', $Build,
-    '-Minutes', $Minutes, '-LogDir', "`"$LogDir`"", '-StopFile', "`"$stopFile`"", '-Switch')
+    '-Minutes', $Minutes, '-LogDir', "`"$LogDir`"", '-StopFile', "`"$stopFile`"",
+    '-MinFreeCommitGB', $MinFreeCommitGB, '-Switch')
 $runArgs += ($switches | ForEach-Object { "`"$_`"" }) -join ','
 # run.ps1 mails the run's numbers (ingest's record, which notify.ps1 reads);
 # the steps and pictures follow in a note of this script's own, at the end.

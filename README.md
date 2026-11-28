@@ -52,7 +52,7 @@ The 10.5 GB of VRAM in the RX 7900 XTX table is the usage reported for that run.
 Memory use and frame time depend on the scene and settings. The [ray-tracing notes](docs/fork-ray-tracing.md)
 describe which lighting paths run and the remaining rendering issues.
 
-### Renderer patches (off by default while they are tested)
+### Renderer patches (off by default while they are tested; 2, 6 and 7 on by default on NVIDIA, `VICTORY_NVIDIA_DEFAULTS`)
 
 | Switch | What it does |
 |---|---|
@@ -66,11 +66,15 @@ describe which lighting paths run and the remaining rendering issues.
 
 | Switch | What it does |
 |---|---|
+| `VICTORY_RESOURCE_WATCH=1` | The title's blocks of 1 MiB and more from its default allocator (its committed resources among them) get write-watched reservations instead of the host heap, so a refresh copies the pages written instead of the whole buffer. On by default on NVIDIA (`VICTORY_NVIDIA_DEFAULTS`); about +9 % over two A/B pairs; `VICTORY_RESOURCE_WATCH=0` turns it off |
+| `VICTORY_WC_NO_BACK=1` | What shaders write into card copies of the title's write-combined memory (which its CPU writes and does not read) stays on the card: no compare, fetch or merge back, for copies of `VICTORY_WC_NO_BACK_MIN_KB` (default 1024) and more. After VIctory-NVIDIA (-5 ms there); here about +9 % over four A/B pairs. On by default on NVIDIA (`VICTORY_NVIDIA_DEFAULTS`); `VICTORY_WC_NO_BACK=0` turns it off |
+| `VICTORY_NVIDIA_DEFAULTS=0` | On an NVIDIA card, `VICTORY_CARD_WINDOWS_MB=4096`, `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_PORT_DESCRIPTORS=1`, `VICTORY_PORT_GUARD=1` and `VICTORY_PORT_JOURNAL=1` are on by default (RTX 5070 Ti: 8.6-8.9 fps to 13-13.6 in the same room); `0` turns them all off, and a value set by hand wins. No change on AMD |
 | `--console series-s` | The Series S profile: 1080p output, about 5 ms faster, a softer picture |
 | `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
+| `VICTORY_MESH_LAUNCH=1` | Indirect mesh draws read and bound their own record on the card (an amplification stage of ours), with no clamp pass and no waits of ours between draws; after fxceless's fork, where it took 10-15 ms off the usual frame (not yet run here: off; `alt` switches it every 20 s; needs the Windows SDK's `dxc.exe` at build time) |
 | `VICTORY_PIPELINE_1C8=1` | Pipelines the title makes from precompiled descriptions (device method 0x1c8) are made, where understood, instead of all refused (not yet run with the title: off) |
 | `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |
 

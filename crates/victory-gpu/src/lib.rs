@@ -56,6 +56,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod launch;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod port_cbv;
@@ -133,6 +135,14 @@ pub fn frame_phase() -> u32 {
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
+}
+#[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+/// A setting as set, or else its NVIDIA default (`switch::NVIDIA_DEFAULTS`),
+/// for crates that read a setting the NVIDIA defaults include.
+#[cfg(windows)]
+pub fn setting_or_nvidia(name: &str) -> Option<String> {
+    switch::or_nvidia(name)
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
