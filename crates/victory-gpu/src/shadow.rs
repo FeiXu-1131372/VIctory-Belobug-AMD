@@ -2006,7 +2006,8 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// The jobs, each with the [`wide`] call it is of (its batch).
+    jobs: Mutex<std::collections::VecDeque<(usize, Job)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -2059,7 +2060,7 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
@@ -2075,48 +2076,138 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// `VICTORY_WIDE_OWN=1` (off until measured): on the submitting thread, a
+/// [`wide`] call's jobs go to the front of the kept threads' queue, and the
+/// thread helps only with its own. Without it every caller puts its jobs at
+/// the back and, while it waits, runs whatever is at the front: the
+/// submitting thread, which sets the frame, ran landing's merges of card
+/// copies (`Host::card_back`) and other callers' work, or waited for its own
+/// jobs behind them. Run 147 (in-run A/B of `VICTORY_JOIN_QUEUES`): in the
+/// slow phases the planning of the refreshes in front (renderer port #6,
+/// `list_front` on these threads) took 10-21 ms a frame more for the same
+/// work. A shared path; measured on NVIDIA only, this PC cannot test AMD.
+fn wide_own() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_OWN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_OWN").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// Whether this thread is the submitting lane ("victory-submit").
+    static ON_LANE: bool = std::thread::current().name() == Some("victory-submit");
+}
+
+/// Diagnostics: the submitting thread's [`wide`] calls since the last
+/// frame-rate line, ns: 0 running other callers' jobs, 1 running its own,
+/// 2 waiting for its own on the kept threads; 3 the calls.
+#[cfg(feature = "diagnostics")]
+static WIDE_LANE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`WIDE_LANE`] per frame, taken (for the frame-rate line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wide_lane_line(frames: f64) -> String {
+    let n: Vec<f64> = WIDE_LANE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    format!(
+        "{:.1} ms running other callers' jobs, {:.1} its own, {:.1} waiting for its own on the kept threads, in {:.0} calls ({})",
+        n[0] / 1e6,
+        n[1] / 1e6,
+        n[2] / 1e6,
+        n[3],
+        if wide_own() { "VICTORY_WIDE_OWN: its own only, first" } else { "the queue's order" }
+    )
+}
+
+/// The first job of `batch` in `queue`, taken.
+fn take_own(queue: &mut std::collections::VecDeque<(usize, Job)>, batch: usize) -> Option<(usize, Job)> {
+    let at = queue.iter().position(|(b, _)| *b == batch)?;
+    queue.remove(at)
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    let lane = ON_LANE.with(|lane| *lane);
+    wide_as(jobs, lane, lane && wide_own());
+}
+
+/// [`wide`]; `lane`: the caller is the submitting thread (for the counts),
+/// `own`: [`wide_own`].
+fn wide_as(jobs: Vec<Job>, lane: bool, own: bool) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
         }
         return;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = lane;
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // (Unique while the call lasts: the jobs hold `left`.)
+    let batch = Arc::as_ptr(&left) as usize;
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
+        let wrapped = jobs.into_iter().map(|job| {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            (
+                batch,
+                Box::new(move || {
+                    job();
+                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *n -= 1;
+                    if *n == 0 {
+                        left.1.notify_all();
+                    }
+                }) as Job,
+            )
+        });
+        if own {
+            let wrapped: Vec<(usize, Job)> = wrapped.collect();
+            for item in wrapped.into_iter().rev() {
+                queue.push_front(item);
+            }
+        } else {
+            queue.extend(wrapped);
         }
     }
     workers.more.notify_all();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if own { take_own(&mut queue, batch) } else { queue.pop_front() }
+        };
         match job {
-            Some(job) => {
+            Some((of, job)) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                #[cfg(feature = "diagnostics")]
+                let began = lane.then(std::time::Instant::now);
+                job();
+                #[cfg(feature = "diagnostics")]
+                if let Some(began) = began {
+                    WIDE_LANE[usize::from(of == batch)].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = of;
             }
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let waiting = lane.then(std::time::Instant::now);
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(waiting) = waiting {
+        WIDE_LANE[2].fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        WIDE_LANE[3].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2339,9 +2430,33 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, take_own, wide, wide_as};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// With `VICTORY_WIDE_OWN`'s form every job still runs once before the
+    /// call returns, and a caller takes only its own batch's jobs.
+    #[test]
+    fn a_caller_on_its_own_runs_every_job_and_takes_only_its_own() {
+        for n in [2usize, 7, 300] {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let jobs: Vec<Job> = (0..n)
+                .map(|i| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        ran.fetch_add(i + 1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            wide_as(jobs, false, true);
+            assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
+        }
+        let job = || Box::new(|| {}) as Job;
+        let mut queue: std::collections::VecDeque<(usize, Job)> = [(1, job()), (2, job()), (1, job())].into_iter().collect();
+        assert_eq!(take_own(&mut queue, 2).map(|t| t.0), Some(2));
+        assert!(take_own(&mut queue, 2).is_none());
+        assert_eq!(queue.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 1]);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.

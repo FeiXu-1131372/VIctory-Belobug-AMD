@@ -8400,9 +8400,161 @@ impl Split {
 #[cfg(feature = "diagnostics")]
 static STEPS_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Diagnostics: [`Batch::refresh_front`]'s planning since the last
+/// frame-rate line. Run 149 (in-run A/B of `VICTORY_JOIN_QUEUES`, timelines
+/// at 325 and 365 s): in the slow phases about 23 plannings a frame took over
+/// 2 ms (at most 24 ms), against none in the on phase (at most 0.85): one
+/// list's fold (`list_front`) ran 20-24 ms on one thread with the others
+/// idle, then the joining on the submitting thread 10-14 ms. These say which
+/// list and how big. Run 150: the slow phases' slowest folds were of the
+/// fast phases' sizes (about 4,500 copies) and took 22-117 ms against 4-6,
+/// the joinings of the same 4,500 spans 17-75 ms against 5-7; and in 149's
+/// timeline the submitting thread was in its spans about 20 ms a frame
+/// neither running nor waiting, against 4 in the on phase. So how much of
+/// each ran on a processor.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct PlanStat {
+    /// Plannings beside (renderer port #6) and their ns; on this thread.
+    wide: [u64; 2],
+    serial: [u64; 2],
+    /// The slowest list's fold: ns, ns on a processor, the processors at
+    /// its start and end, steps, copies, textures.
+    list: [u64; 7],
+    /// The slowest joining: ns, ns on a processor, lists, textures looked
+    /// at, due, spans.
+    join: [u64; 6],
+    /// Folds of 1 ms and more: how many, their ns, their ns on a processor.
+    long: [u64; 3],
+    /// All joinings: ns, ns on a processor.
+    joins: [u64; 2],
+}
+
+#[cfg(feature = "diagnostics")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// Diagnostics: a stretch of one thread's work, and how much of it the
+/// thread ran on a processor (its cycles against the clock's, both counted
+/// by the time-stamp counter).
+#[cfg(feature = "diagnostics")]
+struct Stretch {
+    at: std::time::Instant,
+    cycles: u64,
+    clock: u64,
+    cpu: u32,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Stretch {
+    /// This thread's cycles so far, the clock, the processor it is on.
+    fn now() -> (u64, u64, u32) {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumber, GetCurrentThread};
+        let mut cycles = 0;
+        // SAFETY: this thread's own pseudo handle and a counter of ours.
+        unsafe {
+            QueryThreadCycleTime(GetCurrentThread(), &mut cycles);
+            (cycles, std::arch::x86_64::_rdtsc(), GetCurrentProcessorNumber())
+        }
+    }
+
+    fn begin() -> Stretch {
+        let (cycles, clock, cpu) = Stretch::now();
+        Stretch { at: std::time::Instant::now(), cycles, clock, cpu }
+    }
+
+    /// ns, ns of them on a processor, the processors at the start and at
+    /// the end.
+    fn end(&self) -> [u64; 4] {
+        let (cycles, clock, cpu) = Stretch::now();
+        let ns = self.at.elapsed().as_nanos() as u64;
+        let share = cycles.saturating_sub(self.cycles) as f64 / clock.saturating_sub(self.clock).max(1) as f64;
+        [ns, (ns as f64 * share.min(1.0)) as u64, u64::from(self.cpu), u64::from(cpu)]
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static PLAN_STAT: std::sync::Mutex<Option<PlanStat>> = std::sync::Mutex::new(None);
+
+/// [`PLAN_STAT`]: one list folded ([`Stretch::end`]).
+#[cfg(feature = "diagnostics")]
+fn plan_list(took: [u64; 4], steps: usize, front: &ListFront) {
+    let mut stat = PLAN_STAT.lock().unwrap_or_else(|e| e.into_inner());
+    let stat = stat.get_or_insert_with(PlanStat::default);
+    if took[0] >= 1_000_000 {
+        stat.long[0] += 1;
+        stat.long[1] += took[0];
+        stat.long[2] += took[1];
+    }
+    if took[0] > stat.list[0] {
+        stat.list = [took[0], took[1], took[2], took[3], steps as u64, front.copies.len() as u64, front.textures.len() as u64];
+    }
+}
+
+/// [`PLAN_STAT`]: a planning beside, `ns` in all, `joined` of them joining
+/// its lists' folds ([`Stretch::end`]; [lists, textures looked at, due,
+/// spans]).
+#[cfg(feature = "diagnostics")]
+fn plan_joined(ns: u64, joined: [u64; 4], n: [usize; 4]) {
+    let mut stat = PLAN_STAT.lock().unwrap_or_else(|e| e.into_inner());
+    let stat = stat.get_or_insert_with(PlanStat::default);
+    stat.wide[0] += 1;
+    stat.wide[1] += ns;
+    stat.joins[0] += joined[0];
+    stat.joins[1] += joined[1];
+    if joined[0] > stat.join[0] {
+        stat.join = [joined[0], joined[1], n[0] as u64, n[1] as u64, n[2] as u64, n[3] as u64];
+    }
+}
+
+/// [`PLAN_STAT`]: a planning on this thread, `ns`.
+#[cfg(feature = "diagnostics")]
+fn plan_serial(ns: u64) {
+    let mut stat = PLAN_STAT.lock().unwrap_or_else(|e| e.into_inner());
+    let stat = stat.get_or_insert_with(PlanStat::default);
+    stat.serial[0] += 1;
+    stat.serial[1] += ns;
+}
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    if let Some(s) = PLAN_STAT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let share = |ran: u64, ns: u64| 100.0 * ran as f64 / ns.max(1) as f64;
+        tracing::info!(
+            "the refreshes in front's planning per frame: {:.1} beside in {:.1} ms, {:.1} on the submitting thread in {:.1} ms; \
+             {:.1} lists' folds of 1 ms and more ({:.1} ms, {:.1} of them on a processor); \
+             the slowest fold {:.1} ms ({:.0} % on a processor, processors {} to {}), of {} steps, {} copies, {} textures; \
+             the joinings {:.1} ms ({:.1} on a processor); \
+             the slowest joining {:.1} ms ({:.0} % on a processor), of {} lists, {} textures looked at, {} due, {} spans",
+            s.wide[0] as f64 / frames,
+            ms(s.wide[1]) / frames,
+            s.serial[0] as f64 / frames,
+            ms(s.serial[1]) / frames,
+            s.long[0] as f64 / frames,
+            ms(s.long[1]) / frames,
+            ms(s.long[2]) / frames,
+            ms(s.list[0]),
+            share(s.list[1], s.list[0]),
+            s.list[2],
+            s.list[3],
+            s.list[4],
+            s.list[5],
+            s.list[6],
+            ms(s.joins[0]) / frames,
+            ms(s.joins[1]) / frames,
+            ms(s.join[0]),
+            share(s.join[1], s.join[0]),
+            s.join[2],
+            s.join[3],
+            s.join[4],
+            s.join[5]
+        );
+    }
+    tracing::info!("the submitting thread's work spread over threads per frame: {}", crate::shadow::wide_lane_line(frames));
     {
         let n: Vec<f64> = STEPS_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -9034,6 +9186,8 @@ impl Batch {
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
+        #[cfg(feature = "diagnostics")]
+        let plan_began = std::time::Instant::now();
         let mut due = Vec::new();
         // Renderer port #6: each list's part made on the threads beside, and
         // joined here in order (`list_front`, `join_fronts`): one submission
@@ -9057,10 +9211,18 @@ impl Batch {
                 // SAFETY: as above; a list's deferred steps are behind its lock.
                 let list = unsafe { &**at.0.add(n) };
                 debug_assert!(n < at.1);
-                let front = list_front(&list.deferred().copies, textures);
+                #[cfg(feature = "diagnostics")]
+                let began = Stretch::begin();
+                let deferred = list.deferred();
+                let front = list_front(&deferred.copies, textures);
+                #[cfg(feature = "diagnostics")]
+                plan_list(began.end(), deferred.copies.len(), &front);
+                drop(deferred);
                 *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
             });
             drop(lists);
+            #[cfg(feature = "diagnostics")]
+            let joining = Stretch::begin();
             planning.next("refreshes in front: the spans");
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
             for front in &fronts {
@@ -9071,6 +9233,12 @@ impl Batch {
                 }
             }
             let spans = join_fronts(&fronts, parts);
+            #[cfg(feature = "diagnostics")]
+            plan_joined(
+                plan_began.elapsed().as_nanos() as u64,
+                joining.end(),
+                [fronts.len(), fronts.iter().map(|f| f.textures.len()).sum(), due.len(), spans.len()],
+            );
             self.refresh_spans(spans, due, planning);
             return;
         }
@@ -9106,6 +9274,8 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        plan_serial(plan_began.elapsed().as_nanos() as u64);
         self.refresh_spans(spans, due, planning);
     }
 

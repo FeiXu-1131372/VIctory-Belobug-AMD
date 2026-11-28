@@ -1043,8 +1043,10 @@ fn started() -> bool {
         }
         let worker = || {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            let priority = crate::cores::lane_priority().unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL);
             // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            tracing::info!(priority, "the submitting thread's priority in the process's class (VICTORY_LANE_PRIORITY)");
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));

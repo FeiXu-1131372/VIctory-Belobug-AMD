@@ -299,6 +299,33 @@ fn chain_priority() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHAIN_PRIORITY").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_LANE_PRIORITY`: the priority, within the process's class, of the
+/// threads a frame waits for one by one: the submitting thread
+/// (`queue::behind`) and the wide threads whose jobs it waits for (ranked on
+/// the chain, [`rank`]). `2`: highest; `15`: time critical; unset or anything
+/// else: as before (the submitting thread above normal, the wide threads as
+/// [`chain_priority`] says). Off until measured.
+///
+/// Why: the title's priorities pass as it sets them but the lowest
+/// (`title_priority` in victory-hle). Run 151's timeline (in-run A/B of
+/// `VICTORY_JOIN_QUEUES`, 147's scene): twelve title threads at highest, eight
+/// of them held to logical processors 0-7 and four to 8-12, and one at above
+/// normal (ours too) busy 65-81 % of a processor, against the submitting
+/// thread at above normal and the wide threads at normal, held to processors
+/// 0-11. In the slow phases the planning's slowest folds and joinings were
+/// on a processor 5-30 % of the time they took. (`VICTORY_CHAIN_PRIORITY`'s
+/// above normal is still below the title's highest.) Shared code; measured
+/// on NVIDIA only, this PC cannot test AMD.
+pub(crate) fn lane_priority() -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
+    static ASKED: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_LANE_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("2") => Some(THREAD_PRIORITY_HIGHEST),
+        Some("15") => Some(THREAD_PRIORITY_TIME_CRITICAL),
+        _ => None,
+    })
+}
+
 /// Threads ranked by [`chain_priority`]: a handle of each, and whether its
 /// work is ahead of the frame's chain (else on it).
 static RANKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -307,6 +334,9 @@ static RANKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec:
 /// the frame's chain, or on it.
 fn ranked_priority(on: bool, ahead: bool) -> i32 {
     use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    if let (false, Some(lane)) = (ahead, lane_priority()) {
+        return lane;
+    }
     match (on, ahead) {
         (false, _) => THREAD_PRIORITY_NORMAL,
         (true, true) => THREAD_PRIORITY_BELOW_NORMAL,

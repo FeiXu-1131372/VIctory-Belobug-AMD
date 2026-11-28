@@ -11,6 +11,9 @@ use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 pub(super) struct Threads {
     /// By number: its processor cycles so far, its name, where it started.
     all: HashMap<u32, (u64, String, usize)>,
+    /// By number: its priority (relative to the process's class), its mask
+    /// of processors, how many processor sets it is held to (0: none).
+    look: HashMap<u32, (i32, usize, u32)>,
     /// The processor's clock and the performance counter then.
     cycles: u64,
     ticks: u64,
@@ -38,8 +41,10 @@ impl Threads {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         };
+        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION,
+            GetCurrentProcessId, GetThreadDescription, GetThreadGroupAffinity, GetThreadPriority, GetThreadSelectedCpuSets,
+            OpenThread, THREAD_QUERY_INFORMATION,
         };
         /// `ThreadQuerySetWin32StartAddress`.
         const START: i32 = 9;
@@ -70,8 +75,14 @@ impl Threads {
                             text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
                             LocalFree(name.cast());
                         }
+                        let priority = GetThreadPriority(thread);
+                        let mut group = GROUP_AFFINITY::default();
+                        GetThreadGroupAffinity(thread, &mut group);
+                        let mut sets = 0u32;
+                        GetThreadSelectedCpuSets(thread, std::ptr::null_mut(), 0, &mut sets);
                         CloseHandle(thread);
                         threads.all.insert(entry.th32ThreadID, (cycles, text, start));
+                        threads.look.insert(entry.th32ThreadID, (priority, group.Mask, sets));
                     }
                 }
                 more = Thread32Next(snapshot, &mut entry) != 0;
@@ -582,7 +593,10 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         })
         .collect();
     threads.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let _ = writeln!(text, "\nthreads, per frame: running, waiting in what is wrapped, outermost spans of ours");
+    let _ = writeln!(
+        text,
+        "\nthreads, per frame: running, waiting in what is wrapped, outermost spans of ours [priority, processors' mask, processor sets]"
+    );
     for (id, ran, waited) in threads.into_iter().filter(|t| t.1 / frames >= 0.2).take(60) {
         let mut sums: BTreeMap<&str, u64> = BTreeMap::new();
         let mut reach = 0;
@@ -596,7 +610,8 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         let mut sums: Vec<(&str, u64)> = sums.into_iter().collect();
         sums.sort_by_key(|s| std::cmp::Reverse(s.1));
         let spans: Vec<String> = sums.iter().take(5).map(|(name, sum)| format!("{name} {:.1}", ms(*sum) / frames)).collect();
-        let _ = writeln!(text, "  {:6.1} ran {:6.1} waited  {:36} {}", ran / frames, ms(waited) / frames, label(id), spans.join(", "));
+        let look = after.look.get(&id).map_or(String::new(), |&(priority, mask, sets)| format!("  [p{priority:+} {mask:x} s{sets}]"));
+        let _ = writeln!(text, "  {:6.1} ran {:6.1} waited  {:36} {}{look}", ran / frames, ms(waited) / frames, label(id), spans.join(", "));
     }
 
     // Spans, all threads, each by name with what lies in it.

@@ -1504,6 +1504,38 @@ wave. VIctory-NVIDIA found that in its water tiles ("dark rectangles") and fixed
 and `LDS_FIRST_INIT` switches (its commit 64d4931), which this tree does not have. They are being ported behind
 switches, off by default and acting only on 32-lane hosts, with the 64-lane refusals beside them.
 
+Later reading (`[sunblocks-1129]`, a subagent of opus-worker's; no game run). The loop lead is closed by `[w64port-1129]`,
+and the 8-pixel grid is now placed:
+- **Each block is one tile and one decision [code].**
+  - The two checkerboard programs, the mask generator `5cf00dc39042edaf` and the ray trace `559d9f0184e15fe3`, are
+    32-lane programs working on 8x8-pixel tiles.
+  - One thread per tile makes the tile's decision for each light. It compares the tile's variance with a threshold
+    read from a small counter buffer, and checks whether the trace list (sized by a constant) is full.
+  - The tile is then either filled with its average or put on the trace list. The decision goes through group memory
+    to every thread of the tile.
+  - So one wrong decision, or one wrong traced result, makes one wrong 8x8 block [guess].
+- **Lanes reading the decision too early is ruled out [measured].** Seven probe programs ran on the 5070 Ti, with
+  the store before the read exactly as the translation emits it: a writer after an atomic, wave ops in the branch,
+  a slow writer in lane 31, and a ballot before the read. There were 0 stale reads in 32 lanes over thousands of
+  rounds.
+- **The translation is 1:1 [code].**
+  - These two programs translate as wave 32, one host wave per group, so none of the 64-lane machinery touches them.
+  - The 64-lane tile programs (`f11c3ddeaeb7d602`, `0ea6fac38d096770`) have barriers around their group memory.
+  - `VICTORY_LOOPS_WAVE=2` does change both checkerboard programs' translations offline, so 126 ran altered ones and
+    the blocks stayed.
+- **Untested inputs [guess].** The per-frame clear program `e22a5d3d6857a2f5` sets the threshold from last frame's use
+  of the trace list. It reads and writes the counters through a float-typed view, while the mask generator updates
+  them with integer atomics. That holds only if the card passes the bits through unchanged, as lower.rs assumes.
+- **[bvhsync-1128] already narrowed it:** right structure sizes cleaned the sink, the toilet and the pole, and left the
+  far-wall rectangles.
+- **154 skipped `559d9f0184e15fe3` [measured].** The log shows it dropped once a frame. The blocks shot matches 125's:
+  the far-wall rectangles, the sink, the window light and the blocks on the inmate are all the same. So the traced
+  results are not what makes the blocks. Taking the tracer away changes nothing visible, which fits a trace list that
+  is never used, with every tile filled with its average [guess]. That points back at the threshold and list-size
+  inputs, the counters above among them.
+- **Next:** read those counters in the room. A dump of the tile targets, or a read of the counter buffer, would show
+  whether any tile is ever put on the trace list.
+
 ### A 21 MB copy the title never reads (`[readtrap-1129]`, `[noback-1129]`, opus-researcher's, 131, 134-136)
 
 One copy in the card's memory, 21,045,760 bytes of the title's private memory (not write-combined), is written by shaders
@@ -1564,6 +1596,93 @@ that never had it on (145 at 41-49 ms in the minutes where 144's off phases ran 
 that reorders the line is not to be trusted. The story also moves on its own during long runs (the guard, a
 cutscene, a crowded hall, an office), so runs are compared by stretch, not by clock.
 
+What the off phases after an on phase had, against 144's own early off phases (3-8), its on phases, and 145 at the
+same minutes (`linediff.py`, `bytime.py` in opus-innovator's tools; per phase, 144):
+- the lists' steps less their refreshes and their copies and fills: 18-38 ms a frame, against 5-8 in all three;
+- card-memory sends of about the same 17-20 MB in 224-358 ranges, against 1,600-60,000;
+- page compares of the refreshes, threads together, 0.3 ms against 10; changed runs under flights' writes 158
+  against 3,700-33,000; card steps 430-1,300 fills against 1,800-5,900;
+- landing's "the rest" 13.5 ms against 1.8-4.5, the heap pass's look at slots 19 against 7-11, the title's last
+  submission to its present call 30 ms against 5-15.
+
+It came within 3 s of a flip to off, and went within 3 s of a flip back on. It never showed before about 150 s,
+nor in 124's flips of other switches. The line's state was looked for and is not it: what a join adds is cleared at
+the end of each step, the queues' floors are raised the same way in both modes, and an A/B change does nothing for
+this switch. Which part of the lists' steps holds the extra is what the next build's diagnostics say ("the lists'
+steps per frame"). Until it is named, it may be a slow state the default can reach by itself; 147 brings it about again
+with those lines in.
+
+### The slow state is time off a processor: the title's highest threads hold the fast cores (`[sched-1129]`, opus-innovator's, 147-151)
+
+The slow state's extra is time the submitting thread and its wide threads spend waiting for a processor, not work.
+Twelve of the title's threads run at highest on the fast cores, above both of ours. All runs: 147's scene (the room,
+the guard's cutscene, the crowded hall), `VICTORY_AB=20,VICTORY_JOIN_QUEUES`, 420 s; 2e87f69 with diagnostics-only
+lines added, build 05:16 for 150 and 05:35 for 151. Phase figures are from `planab.py` and `stepsab.py` in
+opus-innovator's tools.
+
+**Where the time is.**
+- **147, the lists' steps by part:** the extra is in the refreshes in front's planning (renderer port #6), 10-21 ms a
+  frame more for the same work. It is not in the refreshes, the preludes or the fills.
+- **149, not the pool:** in every phase the submitting thread ran 0.4-1.0 ms a frame of other callers' jobs on the wide
+  threads, and waited 4-8 for its own. So `VICTORY_WIDE_OWN` (its own jobs first; in the tree, off) was not measured.
+- **149's timeline at 325 s** (a slow phase, 72.1 ms a frame):
+  - 23 plannings a frame took over 2 ms, the longest 24.3.
+  - In that one, one wide thread ran one list's fold for 24.2 ms while the four others stood idle.
+  - The joining on the submitting thread then took 10.6-14.1 ms.
+  - At 365 s (an on phase, 43.4 ms) no planning took over 0.85 ms.
+- **150, not the size:** in the slow phases the slowest folds took 22-117 ms against 4-6 in the on phases, for the same
+  4,400-4,900 copies. The joinings took 17-75 ms against 5-7, for the same 4,400-4,800 spans.
+- **151, the thread's cycles against the clock:**
+  - In the slow phases the slowest folds (19-42 ms) were on a processor 5-30 % of their time, and the slowest
+    joinings (21-44 ms) 5-34 %.
+  - All the joinings took 3-9 ms a frame, of which 1.7-3.1 on a processor.
+  - In the on phases the joinings were on a processor 80-100 % of their time.
+- **149's thread table:** the submitting thread was in its spans 67.5 ms a frame, ran 41.9 and waited 5.8, so about 20 ms
+  were neither. In the on phase: 41 in spans, 32.1 ran, 5.1 waited, about 4 neither. `VICTORY_WIDE_SPIN` is 0, so none of
+  this is spinning.
+
+**Who holds the cores** (151's thread table at 325 s; priorities relative to the process's above-normal class):
+- **The title:**
+  - twelve threads at highest (+2): eight held to logical processors 0-7, four to 8-12;
+  - one at above normal (+1) that may run on 0-13, busy 81 % of a processor in the slow phase against 65 % in the on
+    phase;
+  - one at time critical, on processor 13 alone.
+
+  The title sets these priorities; ours passes them on, all but the lowest (`title_priority` in victory-hle).
+- **Ours:** the submitting thread at above normal (+1); the wide, relay, landing and helper threads at normal. All are
+  held to the 12 fast logical processors (0-11).
+- **So a burst of the title's highest threads takes processors 0-12 ahead of our chain.** Our threads may not move to
+  the slow cores, where none of the title's run. `VICTORY_CHAIN_PRIORITY`'s above normal for the wide threads is still
+  below the title's highest, which may be why it gained nothing.
+- **Not short of processors overall:** victory.exe used 8.8 of 20 in the slow phase and 12.1 in the on phase. It is short
+  of fast ones at our priority.
+
+**Why it shows only after flips, and only after about 150 s:** not known.
+- The title's above-normal thread is busier when we are slower. [throttle-1128] found its frame throttle spins while it
+  waits for us, so a slower frame may make it spin more, at the submitting thread's priority [EST].
+- The default's held runs (145) had no slow state, but their submitting thread also had about 4 ms a frame neither
+  running nor waiting.
+
+**The submitting thread and the wide threads above the title's highest: no gain, off.** `VICTORY_LANE_PRIORITY`
+(new, opus-innovator's, off) sets both: `15` is time critical, `2` highest, and unset keeps above normal and normal.
+The pair ran on build 05:48 (2e87f69 with the diagnostics above) in 145's set-up, the plain default otherwise,
+without `VICTORY_AB` or a timeline:
+- **152, `=15`:** 47.7 ms a frame since 'blocks' (late window 42.8), the submitting thread's worked 45.33.
+- **153, default:** 47.0 (late window 42.3), worked 45.30.
+- **The 30 s bins** were within 1-3 ms of each other throughout.
+
+It does what it says:
+- **With it**, each second's slowest fold took 0.9-3.5 ms, and from 180 s on it was on a processor 99-100 % of that.
+- **Without it**, the slowest took 1.9-5.2 ms at 1-6 %: one wait for a processor of about 4-5 ms now and then. That is
+  worth about 0.3 ms a frame in the planning.
+
+The default never reached the slow state here, and the frame is set by the rest of the submitting thread's work.
+The thread's other 4 ms a frame neither running nor waiting is not a wait for a processor: worked stayed the same at
+time critical. So it is most likely blocking inside system or driver calls the timeline does not wrap [EST].
+Kept as a tool:
+- it should keep an in-run A/B from falling into the slow state [EST, not tried];
+- it is the first thing to try if a scene's title threads crowd the fast cores.
+
 ### Release against diag (`[release-1129]`, 139, 140)
 
 The same source (3647c27), the new default, sunroom-fast: the diag profile (no LTO, 16 codegen units) 18.42 fps (139),
@@ -1609,11 +1728,10 @@ cutscene and the crowded hall, 3,662-6,251 draws a frame; stopped by the scene's
 -20.8 +-3.2 ms with draws as the covariate (median -21.3 +-3.3), each cycle -12.9, -20.2, -30.1; host submissions
 16.0 to 8.0 a frame, the line thread's work 68.1 to 47.7 ms, joins going on with another queue's entries 11.7
 times a frame. In the hall the phases with it run at 47-52 ms, those without at 73-88. The lists cap at 128:
--0.3 +-3.2, nothing. The off phases are slower than 139 (54 ms) because the scene was heavier, not because of the
-switch: their per-second lines are flat (no decay after a phase with it on), and the line's figures in them (29
-parts, 13 joined, 17 in the line) are 139's. Pictures of each set of bits (`shots-ab.py`): the same scenes, no
-flicker or stale frames seen. A host submission joined away saved some 2.5 ms of the submitting thread, not the
-0.5-0.8 the stage medians suggested [EST]. Held on against off, in the sunroom: 142 and 143.
+-0.3 +-3.2, nothing. Pictures of each set of bits (`shots-ab.py`): the same scenes, no flicker or stale frames
+seen.
+
+Held on against off, and why the in-run figures misled: `[joinq-1129]`.
 
 ### The 64-lane port in the game (`[w64port-1129]`, 125, 126)
 
@@ -1956,6 +2074,10 @@ R32G32B32A32_UINT with unordered access; that is the way to mirror it. Parked un
   the frame account's "lists reset" +0.64 ±0.31 (the resets did move), the frame -0.04 ±1.47. It was sized at 2.3 ms
   from 14 of 370 samples of 133's profile, inside the profiler's window, which inflates driver and kernel time:
   size cuts from a timeline outside that window.
+- `VICTORY_LANE_PRIORITY=15` `[sched-1129]` (152 against 153): the submitting thread and the wide threads at time
+  critical, above the title's twelve threads at highest. The planning's waits for a processor are gone, and the frame
+  stays the same (47.7 against 47.0 ms, worked 45.33 against 45.30). Kept, off, for scenes where the title crowds the
+  fast cores.
 
 ## What is next
 
