@@ -2464,6 +2464,843 @@ with no copy from about 300 to about 100 a frame at 12.02 fps (builder alone 13.
 (`VICTORY_BVH_SIZES_TRAP=1`, the size pages trapped) took them to 2.6-10.6 at 13.52, with 200 faults of about
 24 ms. The sun blocks stay with all three: the late sizes are not their cause. Both off.
 
+## The heap's memory machinery, rewritten (`[rhiport-1129]`, opus-memory's, runs 301-306): off
+
+`VICTORY_RHI_PORT` (option 3 of the memory direction), off by default, NVIDIA only. Brief, plan and log are in
+`F:\Dev\victory-data\briefs\memory-direction\` (`PROGRESS.md`). Run 306 was the direction's last run; it stops
+here under the 10 ms rule. Every figure is from this PC (RTX 5070 Ti), on the worktree `memory-direction`, on
+top of e10c0cb, with the base switches and `cache-memory-direction`.
+
+**Where the frame went, the starting point.** The 185 MB heap is section views of physical pages, and the
+kernel's write watch refuses those, so guards were the only way to find the title's writes. The timeline
+(timeline-163, all threads, per frame) puts the guard machinery at about 42 ms: faults 23.8, guard asks 6.8,
+`VirtualProtect` 4.9, guard-lock waits 6.6. The heap splits into five regions by the title's own protections
+(0x1004, 0x1404, 0x8404, 0x2404, 0x2004): the 174 MB buffer is region 3 (27 MB, the ring, no GPU bit),
+region 4 (47 MB, 0x2404) and region 5 (100 MB, 0x2004).
+
+**What was built, all off by default:**
+- `VICTORY_RHI_PORT=1|2`: xmem tells victory-gpu every allocation with the protection asked for.
+  - `=1` cuts the shaders' declared writes out of memory without the GPU-write bit 0x2000.
+  - `=2` only counts.
+- **The heap born write-watched (R1):** the split parts with GPU bits get private `MEM_WRITE_WATCH` memory in
+  place of views, with the pages' bytes (`victory-hle` `modules/xmem/watched.rs`). The kernel then finds the
+  title's writes with no guards.
+  - An alias or a 5th remap gives a part back to a view.
+  - DirectStorage writes are mirrored into the part.
+- `VICTORY_RHI_GUARDS`: the guards over the parts anyway, so one run compares the two finders.
+- `VICTORY_RHI_CENSUS=<s>`: 1,200 frames of guard faults by region and site.
+- `VICTORY_ALLOC_ALIGN=16`: the ring's pieces on 16 bytes.
+- **The full form,** `VICTORY_RHI_PULL`: blocks only the title's CPU writes go to the card's copies by
+  copy-queue pulls from the part opened in place, not through the CPU sides.
+  - Blocks we or the shaders write are never pulled.
+  - A part is let go before it is freed.
+
+**What is proven safe:**
+- 301 (`=2`): no missed write in any protection without the GPU bit, and 0 bytes of title copies into such
+  memory. No 64 KiB block anywhere is written by the GPU alone.
+- 305: no write-watch miss in the heap (the sampled refresh check's 3 stale warnings were 4 MB windows outside
+  it); no part given back.
+- 306: the picture was right into the corridor with the guard, in every phase (opus-worker's reading of the
+  shots, reported).
+- Tests on this PC:
+  - a split part is watched and keeps its pages' bytes; an unmap keeps them; an alias hands the part back to a
+    view with its bytes;
+  - a range across write-watched parts is the kernel's (`watch.rs`; it failed before the fix of 304);
+  - in place on WARP, write-watched memory opens as a heap, the card reads bytes written afterwards, and the
+    watch still sees writes.
+
+**Faults found, and what they were:**
+- **304 (about 1,000 ms a frame, 4 GB of copies a frame).** `GetWriteWatch` refuses a range across
+  reservations (error 87), and the 174 MB buffer spans three parts; the guards took only `MEM_MAPPED` memory.
+  So every refresh copied the buffer whole. Fixed: one ask per part (`rhi_port::private_parts`), and the guards
+  take the parts.
+- **305 (136 ms a frame).** I had tied the sampled refresh check (`VICTORY_REFRESH_CHECK`) to `=2`; it halves
+  the frame rate. Untied.
+- **While the card holds a part open as a heap, `VirtualProtect` inside it fails** (WARP probe: "read-only
+  inside the part false"). So pulls and guards can't share memory: pulls stay off while `VICTORY_RHI_GUARDS` is
+  on, and a guards phase first lets the parts go (`rhi_port::guards_close`).
+- **306: no pull ever ran.** The log shows "0 runs pulled … parts opened 0" in every phase. Two causes, both in
+  the log:
+  1. `OpenExistingHeapFromAddress` on a part (start 0x1d960000, 28 MB) gave E_INVALIDARG (0x80070057) on the
+     card. On WARP, memory reserved straight with `MEM_WRITE_WATCH` opens fine. These parts replace a
+     placeholder, and whether that or the driver makes the difference is not known.
+  2. `shader_writes` marks blocks never-pull before the cut, not after. The 9.8 GB a frame of declared writes
+     put 2,784 blocks of 64 KiB (174 MB, nearly the whole heap) out of reach in the first frames.
+
+  So 306's PULL phases measured the kernel path, and **the full form is unmeasured**.
+
+**What was measured:**
+- 302 (`VICTORY_AB=30`, cutscenes; the path missed the room):
+  - the cut: -0.7 ±1.7 ms;
+  - `VICTORY_ALLOC_TRUST`: -4.4 ±1.8 ms.
+- 306 (`VICTORY_RHI_PORT=1`, `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play, build
+  20261129-1622-mem, log `20261129-164211-306-rhipull.log`). Loaded phases, mean ms (draws a frame):
+
+  | Phases | First | Second |
+  |---|---|---|
+  | guards (today's path) | 62.9 (3,944) | 66.4 (5,286) |
+  | kernel | 55.2 (4,202) | 86.6 (5,196; a hitch, p90 134.6) |
+  | "pull" (in fact the kernel path, see above) | 63.0 (4,298) | 56.5 (4,314) |
+  | guards and pull (pull refuses: guards) | 48.8 (3,494) | 50.8 (3,258) |
+
+  - Per 1,000 draws all four sit at about 13-16 ms, at most about 5 ms apart (opus-worker's fit, reported).
+  - **The write-watched heap does not beat the guards by 10 ms** in this scene.
+  - 303 is no baseline: its play loop never ran (opus-worker).
+- Census (305, guarded phases): 257 guard faults a frame at 365 sites.
+
+**The full form, fixed and measured (307, reopened on the user's order "fix all the bugs that stop the fully
+written version from running end to end"):**
+- **The cause of 306's refusal, measured on the RTX 5070 Ti** (`inplace` test
+  `card_parts_made_each_way_open_as_heaps`, `VICTORY_TEST_ADAPTER=NVIDIA`):
+  - every way of making a part opens as a heap, and the card reads it: plain `VirtualAlloc`; xmem's split
+    placeholder replaced, watched or not; the placeholder released, then `VirtualAlloc` at its address;
+  - but **one read-only or `PAGE_GUARD` page anywhere in the allocation makes `OpenExistingHeapFromAddress`
+    fail with E_INVALIDARG**, and made read-write again it opens. 306 opened the ring just after a GUARDS
+    phase had left guards on it, and the refusal was cached for good.
+- **Fixes:**
+  - `pull_source` lifts the part's guards first (`watch::writing`; the blocks are then not known clean, so
+    nothing is lost);
+  - a refusal is retried each second and counted;
+  - never-pull is marked after the cut;
+  - the let-go no longer depends on the mode.
+- **Out of the game** (`rhi_port` tests `card_pulls_run_end_to_end` and `warp_pulls_run_end_to_end`, on the
+  card and on WARP, 3 passes in a row):
+  - a guarded part is opened;
+  - a copy-queue pull, the fence, the drawing queue's copy into the card's side and back to common, read
+    back;
+  - a CPU write, then a pull again with no call between;
+  - let go, then protectable; reopened and pulled.
+- **307** (build 20261129-1708-mem, log `20261129-171024-307-rhipull2.log`, `VICTORY_RHI_PORT=1`,
+  `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play):
+  - **The pulls ran:** 15-18 MB a frame in 720-911 runs as the pull line gave them, which read about five times too high (see `[image-1129]`): about 3-4 MB and 150-180 runs a frame [EST], 0 opens refused. The ring was opened once per pull
+    stretch (3 opens; 2 let go at GUARDS phases). The 2,352 never-pull blocks are regions 4-5, which the
+    shaders write.
+  - **The picture was right** in the corridor and the cell (my look at the shots).
+  - Loaded phases, mean ms (draws a frame):
+
+    | Phases | First | Second | ms per 1,000 draws |
+    |---|---|---|---|
+    | guards (today's path) | 55.4 (4,426) | 58.0 (5,295) | 12.5, 11.0 |
+    | kernel | 57.8 (5,286) | 57.3 (5,026) | 10.9, 11.4 |
+    | pull | 56.7 (4,365) | 55.9 (4,585) | 13.0, 12.2 |
+
+  - **Flat:** the means are within about 2 ms; per draw, pull is no better.
+  - **What it teaches:** taking 15-18 MB a frame of the ring off the CPU copy path does not move the frame. On
+    this scene, the copies' volume is not the wall.
+
+**Not worth it, as measured:** the declared-write cut; the heap born write-watched in place of guards; the full
+form (copy-engine pulls). All stay in the code, off by default, correct end to end.
+
+## The card image (`[image-1129]`, opus-memory's, runs 308-316): runs end to end, twice as slow
+
+`crates/victory-gpu/src/image.rs`, behind `VICTORY_CARD_IMAGE=1`. It is off by default, NVIDIA and the relay only, and untested on AMD. Every title buffer and window becomes a view of one 64 GiB reserved buffer on the card. Its 64 KiB tiles are mapped as the title uses memory. Each submission sends the CPU's changed dwords up through one scatter pass, and compares and lands the declared shader writes in one pass. opus-researcher's reply 8 sized it as the one lever of 10 ms or more [EST 12-15 ms off the frame]. The idea is xcl's (GPL-3.0, read only; no code taken).
+
+**Faults found, each fixed:**
+- **The write watch's page.** The watch answers in 64 KiB pages, and the plan read them as 4 KiB pages, so writes after the first send were never sent. The out-of-game test on the RTX 5070 Ti found it.
+- **Typed views past 2^27 elements (309, 311, 312: the device removed, "the application made a call that is invalid", about 48-70 s in).**
+  - A typed buffer view counts its first element from the start of its buffer, and the host takes at most 2^27 elements there.
+  - Views of the image itself past its first 512 MiB broke this. These were R32 views of 64-257 elements at image slots 2 and up.
+  - The fix: views are now made of a reserved buffer over their run of slots, its tiles mapped as the image's (`CopyTileMappings`, 58-61 such buffers).
+  - Bisected with `VICTORY_CARD_IMAGE_KINDS=buffers` (diagnostics): buffers alone failed too. The D3D12 debug layer was not installed on this PC then (0x887A002D), so it could not name the call. It has been installed since, with the user's approval (29 Nov, evening), so `VICTORY_D3D12_DEBUG=1` works now.
+- **Width and sizes.**
+  - A view's width was the image's 64 GiB, so the check that refuses a view past its buffer's end no longer refused anything. It is now the copy's own end.
+  - Two constant buffer sizes were cast to u32 from that width. They are now clamped.
+- **Write-combined memory (313: 1.22 fps).** Shader writes into write-combined memory were compared and landed, though copies leave them on the card (`VICTORY_WC_NO_BACK`). 313 declared 2.3-2.8 GB a frame and landed 440-550 MB. They now stay in the image.
+
+**Measured** (all with `VICTORY_AB=15,VICTORY_FSR_OWN_ON_CARD`, 120 s of play from the cell save):
+
+| Run | Build | Image | fps (ms a frame) | Draws a frame | Lists' steps, ms | Refreshes, ms | Copies in the card's memory, ms |
+|---|---|---|---|---|---|---|---|
+| 308 | 1734-mem | off | 19.36 (52) | 1,982 | 22.2 | 14.0 | ~11 (307: 11.3-12.0) |
+| 314 | 1810-mem | on | 9.59 (105) | 3,753 | 14.1 | 5.3 | 57.7 |
+| 315 | 1815-mem | on, 4 KiB parts | 10.42 (97) | 5,969 | 15.9 | 6.1 | 67.0 |
+| 316 | 1821-mem | on, reads in runs | 9.13 (111) | 5,531 | 12.9 | 4.1 | 74.8 |
+
+- **Not a like-for-like pair.** Each run's 120 s ended at a different place in the scene, so draws differ, and the frame grows about 6 ms per 1,000 draws (reply 8). The pair cannot alternate in-run, because a buffer becomes a view or a copy once.
+- **The buckets do say where the time went:**
+  - the per-copy bookkeeping fell as predicted: the lists' steps from 22-30 ms to 13-16, and refreshes from 14-18 ms to 4-6;
+  - the image's plan, counted under "copies in the card's memory", rose from about 11 ms to 58-75 ms on the submitting thread.
+- **A correction (19:30):** the image's line, and `crate::rhi_port`'s pull line, were written every 5 s but divided by the frames of the last second only. Their per-frame figures read about five times too high: in 321 the line gave the plan 530 ms a frame, and the submitting thread's own count gave 105-110 ms. Divide this section's line figures (plans, pages, MB, landing time), and the pull line's in `[rhiport-1129]`, by about 5. The submitting thread's buckets in the table were right. Fixed from build 1933-mem.
+- **What the plan does:** 83 plans a frame. They look at 67,000-81,000 pages of 4 KiB, which is 270-330 MB compared on the CPU against the reference. They send 48-62 MB, and land 12,000-20,000 pages (30-60 MB changed) in 190-280 ms on the landing thread.
+- **The picture is right** (316's shots).
+
+**The plan cut (321-326, builds 1832-1946-mem).** One change at a time, the newer ones switched in-run:
+- **Landings noted at 4 KiB** (`VICTORY_CARD_IMAGE_LAND_BESIDE`): through our view of the title's pages, about 7,800 pages a frame marked sent. Flat (319, 320, 321).
+- **The outside read's items:**
+  - the title's pages read into the ring and compared there, on the 6 under-threads;
+  - no 290 MB buffer, and no list per page;
+  - the watch asked outside the tiles' lock.
+  - The plan's compare fell to about 6 ms and its read to about 8, but asking stayed at 70-77 ms a frame (321, 322).
+- **`VICTORY_RHI_PORT=1` under the image** (319): no change to the asking.
+- **Asking the watch ahead for all of a plan's ranges** (`VICTORY_CARD_IMAGE_ASK_AHEAD`, 322 in-run): flat, -1.7 ms.
+- **The walk** (`VICTORY_CARD_IMAGE_SPARSE`, 323-324 in-run):
+  - Each plan walked every 4 KiB page of its ranges, 1.5 million a frame, for 12,000 looked at. The watch's answer names every page written since tracking began, not since the last send.
+  - Now each 64 KiB watch page keeps the asking as of which a plan checked all 16 of its pages, and is left out until written again. `freed` forgets it and marks the memory to be walked whole.
+  - 324: 69.1-71.2 ms on against 108.7-115.2 off, at like draws: **-42 ms**. 21,000 pages walked a frame. The plan is 34 ms: asking 17, reading 8, comparing 6.
+
+**The like-scene pair** (325 off, 326 on, build 1946-mem, back to back, the same save and keys, `VICTORY_FSR_OWN_ON_CARD=1`, no in-run switching):
+
+| | 325, image off | 326, image on |
+|---|---|---|
+| Frame | 20.61 fps, 49.1 ms | 12.64 fps, 79.5 ms |
+| Draws a frame | 2,200-5,100 | 3,000-7,000 |
+| Asking the write watch | 3.5-4.0 ms | 0.6-0.8 |
+| Under flights' writes | 2.3-4.3 | 0.5-0.6 |
+| Lists' steps (refreshes) | 18.0-22.5 (9.9-14.0) | 10.7-18.0 (3.8-7.5) |
+| Copies in the card's memory (the image's plan inside) | 10.0-11.6 | 29.6-52.3 (plan 37-38) |
+| On the GPU | 0.0-0.2 | 2.6-24.3 |
+
+- **The image's prize outside its plan is about 20 ms a frame on the submitting thread:** asking -3, under flights' writes -3, the lists' steps -7, and the old card copies' ~10 ms.
+- **The plan costs 37 ms,** the landing 37-39 ms on its own thread, and the card 3-24 ms of its scatter and compare.
+- **The image is 30 ms a frame slower, as of 326.**
+- **To be a gain, the plan must fall to about 5 ms** and the card's part must stay small. The plan's asking (17-20 ms) still reads every watch note of each range, and its read (8 ms) runs on one thread.
+
+**After the pair (327-330, builds 2000-2017-mem):**
+- **The read on the compare threads** (327 in-run; from build 20261129-2110-mem always so, each page read under its lock): the plan's read and compare fell from 9.7-12.8 ms to 6.3-7.3. The frame was flat, so the plan no longer bounds it.
+- **The asking, split (327):** the kernel asked ahead about 2 ms, the watch's answers 4.5-5.5, the 4 KiB parts 0.05, and the walk itself 7-8.
+- **The landing is real, not a units mismatch.** 326 landed 11.6-12.1 MB a frame of changed dwords. 325 (image off) put back about 3 MB: `VICTORY_EXACT_BACK` 2.3-3.0 MB plus 0.4-0.5 MB landed.
+  - 328's census by 1 MiB of title memory: about 117 MiB, none above 0.9 MB, the same regions every frame.
+  - 329 (`VICTORY_CARD_IMAGE_KINDS=buffers`): 62.3 ms a frame and 7.4-7.6 MB landed, so the windows carried about 4.5 MB.
+  - Ruled out:
+    - the picked writes (`VICTORY_PICKED_WRITES` is off);
+    - title memory in place (`VICTORY_INPLACE` is off);
+    - the title's copies at their place being landed twice (330, in-run: flat, taken back out).
+  - The cause is open.
+- **The card's wait:** the compare writes about 4 KB of results per changed page into the PC's memory, where `[importprobe-1129]` measured the card's stores at about 0.2 GB/s. It scales with the landing above. Writing them in video memory needs a copy of a size known only after the pass, so it is not built.
+
+**Three in one run (331, build 20261129-2031-mem, in-run AB, 15 s phases):** the player was in another room than in 330, so only phases within 331 compare (p90 200-350 ms in every phase).
+- **Results on the card** (`VICTORY_CARD_IMAGE_RESULTS_ON_CARD`): the compare writes a buffer in video memory, a small pass sets one predicate per piece, and predicated copies bring back only the pieces that hold entries. Medians were 94-98 ms with it and 99-109 without, about -8 ms (noisy). It stays on with the image. Its cost: about 1 GB more of video memory kept for results, because results are sized for every declared page.
+- **Asking since the range's last plan** (`VICTORY_CARD_IMAGE_SINCE`): no gain. The answers took 5.7-8.2 ms (327: 4.5-5.5), because the journal still reads every note and only the answer is cut. It is now opt-in (`=1`).
+- **The landing, by view:**
+  - buffers 11.3-11.7 MB a frame, windows none, outside any view 0.05;
+  - by size: under 64 KiB 0.6 MB, 64 KiB to 4 MiB 8.5-8.9 MB, 4 MiB and up 1.9-2.6 MB;
+  - the buffers that land most, 0.4-0.9 MiB each with one declared range, land nearly their whole size every frame;
+  - the image also sends 8.2-11.6 MB a frame up, so the CPU and the shaders rewrite about as much as each other.
+
+  The old path's put-back compares the shader's bytes with title memory as it is now, and put back about 3 MB in 325. Why it puts back so much less for these buffers is still open.
+
+**Landing and asking (332-333, builds 20261129-2041 and -2101-mem):**
+- **332** (in-run AB over `VICTORY_CARD_IMAGE_LAND_SAME` and `VICTORY_CARD_IMAGE_LAND_SPREAD`):
+  - 72.9 ms a frame;
+  - the card's wait is gone (0-0.4 ms) with the results on the card;
+  - the landing took 12-17 ms for 1.2-4.1 MB, and skipping dwords title memory already held left out about 2 MB;
+  - both switches were within noise.
+  - **The picture was wrong** at the play shot: purple blocks and speckled tiles in the shower room.
+- **333** (in-run AB over `VICTORY_CARD_IMAGE_QUEUE`, a log of pages newly noted by the write watch's journal): flat.
+  - The plan walked only about 1,100 watch pages a frame, but its asking stayed at 17-34 ms. Asking the watch range by range costs 5-11 ms even with no list returned, and the walk over about 19,000 4 KiB pages costs the rest.
+  - Every declared range was already covered by a refresh (0.0 MB outside), so asking for the declared ranges adds nothing.
+- **Stale pages** (`VICTORY_CARD_IMAGE_CHECK=1`, 333): each plan compared a sample of the pages it took as unchanged since their send with title memory.
+  - Of about 190 pages sampled a frame, 0.03-0.16 differed, with the queue on and off alike.
+  - Many differed in every dword.
+  - The image holds stale pages. This fault is the likely cause of the wrong pictures, and it must be fixed before any timing counts.
+
+**The stale pages fixed, and a fair pair (334-336, builds 20261129-2110 and -2121-mem):**
+- **The fault:** the plan read each title page before taking the page's lock. A landing between the read and the compare left the reference holding the card's bytes while the read held the title's old ones, and those went up as the title's own change. Found in Neon's review and confirmed in the code.
+- **The fix:** each page is now read under its lock.
+- **The check after the fix:**
+  - 334: 0.01-0.05 of about 190 sampled pages a frame still differed;
+  - 336 asked the watch again for each such page, and every one had been written by the CPU after the plan's asking. That is not a fault: the next plan sends it;
+  - 336 found no stale page in any of its 38 readings.
+- **The pictures** were right in 334, 335 and 336, including the shower room that was wrong in 332.
+- **Other fixes in the same builds:**
+  - barriers before the scatter and after the compare;
+  - landings give back without the plan's lock;
+  - the relay leaves the image's views alone;
+  - results sized at four times the peak (2,609 entries) instead of every declared page;
+  - buffers only by default.
+- **A corrected figure:** the `VICTORY_EXACT_BACK` line divides by one second's frames on a 5-second line, like the image's lines did, so 325 put back about 0.46-0.6 MB a frame, not 2.3-3.0.
+- **The pair, same build and scene:**
+
+  | Run | Image | Frame | Readings | Submitting thread prepares | Copies | The image's plan | Relay waited for the card |
+  |---|---|---|---|---|---|---|---|
+  | 335 | off | 68.0 ms | +-6.7 % | 33-40 ms | 13-17 ms, 41-52 MB | | 18 ms |
+  | 336 | on | 79.5 ms | +-9.9 % | 37-44 ms | 7-10 ms, 19-25 MB | 23-24 ms (asking 13-14) | 20 ms |
+
+  The image is correct now but not a win: its plan costs more on the submitting thread than the copies it saves. Asking the write watch, range by range, is the larger part of the plan.
+
+**Why it is slow.**
+- The write watch's 64 KiB grain makes every page of a written watch page a compare. The journal does not know the 4 KiB parts here: `parts_written` answered whole pages, and 315 compared as many pages as 314.
+- Reading the pages in runs (316, one kernel call per run in place of one per page) did not move it. The cost is the compare and its bytes, not the calls.
+- **Verdict so far:** as built, the image is not a gain, and it stays off by default. That is not a verdict on the design: outside the plan, the submitting thread's work fell to about 17-19 ms at 5,500-6,000 draws, and the plan itself was written serially (one thread, a lock and a list made per page, 316 added a 290 MB zeroed buffer a frame). The plan is being cut first (below).
+
+**What is next, if it is pursued:**
+- the CPU's writes at 4 KiB grain (the kernel's own grain) into the image's plan;
+- or one plan per frame in place of one per submission;
+- or the compare on the card.
+
+Each is a design change of hours [EST], and none is measured.
+
+**Cut further, then parked (337-351, builds 20261129-2133 to -2255-mem, the jail scene of 325):**
+
+The plan was cut one cost a run. Each run was read by its own timers, because the frame
+figures of these runs swing with time the title spends waiting (see "Baseline" below).
+
+| Run | Build | What changed | What it did |
+|---|---|---|---|
+| 337 / 338 | 2133 | stop-loss pair; queue of new notes, askings joined | 59.7 off / 81.6 on; plan 28-32 ms |
+| 339 | 1946 (kept) | 337's scene on 325's exe | 62.2 ms: the off floor moved with the run, not the build |
+| 340 | 2149 | title frees told to the image; kept views' ranges as flying; queue opt-in | plan 23-27 ms; the asking split by timers |
+| 341 | 2155 | landed pages not marked sent; askings joined (AB) | joined: 395 askings a frame against 550, answers 4-5 ms either way: flat, opt-in |
+| 342 | 2217 | the compare reads through our view (AB) | about half the pages had one; comparing 8-10 against 6.5-10 ms: flat, opt-in |
+| 343 | 2223 | timers on every stretch | compare 32-44 ms on its threads (about 4 us a page), 7-11 wall |
+| 344 | 2229 | runs of pages read in one call under one lock (`READ_RUNS`, AB) | about 9 pages a call; at most 1 ms; kept on |
+| 345 | 2229 | asked since each range's last plan (`SINCE`, AB) | the walk 0.9-1.4 against 2.3-2.8 ms; the asking 10.5-13.3 against 13-14.2; now on |
+| 346 | 2239 | a stack profile | the plan 37 % of the submitting thread; a fifth of it in `pages_joined`'s sort |
+| 347 | 2245 | the run-finding sort | the asking 9.3-11.7 ms |
+| 348 | 2245 | queue against `SINCE` (AB) | answers 2.7-3.5 against 3.2-4.5 ms, the asking alike: `SINCE` stays |
+| 349 | 2255 | written pages under no flight sent whole (`SEND_WHOLE=1`, AB) | compare wall 5.2-7.2 against 8.1 ms; 22-27 MB a frame sent against 5 |
+| 350 / 351 | 2255 | fair pair, off then on (`SEND_WHOLE=1`, `CHECK=1`) | see below |
+
+**The pair (350 off, 351 on; medians over the play, 35-36 readings each).** The picture was
+right, and the check found no page stale in 35 readings.
+
+| | 350 off | 351 on |
+|---|---|---|
+| Frame | 53.5 ms | 59.2 ms |
+| Preparing | 35.6 ms | 41.7 ms |
+| Our submitting thread worked | 42.1 ms | 50.9 ms |
+| Copies | 13.8 ms, 47.6 MB | 8.0 ms, 20.2 MB |
+| The image's plan | - | 20.1 ms (asking 9.9, compare 5.6, lists 2.5, before the asking 1.4) |
+| The relay waited for the card | 17.7 ms | 18.1 ms |
+| The image's landing, on the relay | - | 12.7 ms |
+
+**Why it is parked: the cost is structural.**
+- **What the image saves outside its plan.** About 11 ms a frame on the submitting thread
+  (read by opus-worker from 350/351):
+  - the copies: 13.8 down to 8.0 ms (the buffers' 27.4 MB a frame);
+  - the asking for them: 4.1 down to 1.9 ms;
+  - the reads under shader writes: 2-3 down to 0.6 ms;
+  - the lists' steps: 23-27.5 down to 14-18 ms.
+
+  With a 20 ms plan, the net is +8.8 ms.
+- **What it gives back on the card.** Nothing measurable. The relay waits for the card as
+  long with the image as without (18.1 against 17.7 ms). What shaders write and the CPU then
+  reads was already small: about 0.5 MB a frame copied back.
+- **Its floor.** The compare that moves the written bytes into the ring (5.6 ms), recording
+  its lists (2.5) and its setup (1.4) come to about 9.5 ms. An asking that cannot reach 0
+  comes on top; it is 9.9 ms now, over about 15 plans a frame. That floor is about the size
+  of what the image saves.
+- So the most it could reach is break-even, or a gain of a few ms [EST], and it buys no card
+  time. It stays off by default (`VICTORY_CARD_IMAGE`).
+
+**A write-watch gap found on the way (not the image's).** The check's one stale page across
+338-348 was always 0xad23b0000. That physical page is mapped at seven other addresses, and it
+differed only in its first two dwords (title 16913 and 26, the reference 17936 and 5). The
+image never landed on it. The CPU wrote through another address, and no note reached this
+one, although `VICTORY_VIEW_GUARD` guards a page's views together. The copies' path uses the
+same watch, so it is likely exposed too. That is not checked yet.
+
+**Baseline (`baseline-drift.md`, opus-worker's).** The image-off frame went from 48.6 ms
+(325) to 60+ ms (339), on the same exe. Our submitting thread worked about 45 ms a frame in
+both. The difference is the card idle because the title had not submitted yet: 0.4 ms against
+15.1 ms a frame. It tracks title memory being remapped (texture refreshes read through the
+kernel, 6 against 53 a frame), and it comes and goes from run to run. Judge image on against
+off by the submitting thread's own work, not by the frame.
+
+## Copies through the bus and refresh rounds left open (`[bar-rounds-1130]`, opus-memory's, 358-359)
+
+From `next-lever-1129` (L1, L3). Builds 20261130-0031-mem and -0042-mem, image off, the jail scene of 350, AB in 15 s phases. Both are flat and stay off.
+
+**L1, `VICTORY_CARD_BAR=<MiB>` (358): the premise does not hold.**
+- **What it does.** Copies in the card's memory up to that size get their card side in card memory the CPU maps. While shaders were never declared to write a copy, a refresh writes what changed straight through the bus, once the card has run the last submission that sent the copy the old way. `VICTORY_CARD_BAR_WRITE` (AB) chooses the way; `VICTORY_CARD_BAR_CEILING` (diagnostics) drops them unsent.
+- **The split it counts.** Copies shaders never write change 15-100 ranges and 0-4 MB a frame. Copies they write change 1,000-21,000 ranges and 17-22 MB. Through the bus went about 2 MB a frame in 0.4 ms on all threads.
+- **Our submitting thread worked** 43.4 ms with neither bit and 43.9 with the bus alone (all seconds; 3-4 seconds a combination passed the gate).
+- So the card bucket's 10 ms is the copies shaders write, which the bus cannot take.
+
+**L3, `VICTORY_REFRESH_PAST_COPIES=1` (358, 359): flat.**
+- **What it does.** A title copy, or a placed copy, whose destination no pending refresh covers, and is not shown at another address, leaves the round of refreshes open.
+- **What ends the rounds** (`VICTORY_ROUND_COUNTS`), of about 40 a frame: a title copy 1-2.5, a placed copy 15-19, in front of the steps 16-18, else 4.
+- **With the switch** 3-7 title copies and about 5 placed copies a frame left the round open, and the rounds stayed at about 40: the other placed copies write what a pending refresh covers.
+- **359:** our submitting thread worked 41.8 ms off and 44.8 on (all seconds; no second passed the gate).
+
+**Where a round's wall goes** (359, per frame, of 11.3-15.1 ms in all):
+- the asking alone 0.3-0.5 ms (the brief's 2.7 ms is not there now);
+- the jobs 29-50 ms on all threads;
+- the submitting thread's own jobs 6.3-10.5 ms, then 1.8-4.8 ms waiting for the last;
+- each round's longest job, summed, 7.1-9.6 ms. Of that:
+  - kernel askings: 0 (they were asked ahead);
+  - changing protections: 1.0-1.8 ms;
+  - waiting for the guards: 0.0-0.3 ms;
+  - textures: 3-6 rounds' longest;
+  - copied: 13-20 MB, of 0.95-1.7 GB of ranges looked at.
+- So the long jobs are not kernel calls. They are big ranges walked and copied. The submitting thread does about a fifth of the jobs, more than its eighth share: in small rounds the helpers start late.
+
+## The textures finished at the end of each list (`[tex-finish-1130]`, opus-memory's, 381)
+
+Build 20261130-0626-mem on 1db70db, image off, the jail scene of 350, no AB, `VICTORY_ROUND_WRITTEN_ONLY` on by the NVIDIA default. A calm run: 27 % and 24 % of seconds stalled (median 0.4 ms). Gated (45 seconds): frame 43.2 ms, our submitting thread worked 42.3.
+
+**No cut: under 1 ms.** Medians a frame, first and later half:
+- **The textures finished.** 0.75-0.78 ms in 214-223 calls (one per list).
+- **The uploads claimed** (`finish_refresh`). 0.05 ms, for 376-398 textures looked at and 22-30 uploads.
+- **The rest is the refresh.** It is that of the 52-65 textures still due at the end, already on several threads when two or more: about 12 us each, mostly the write watch asked whether a texture was written.
+- **Placed copies.** With the default, the 24-25 placed copies now take 0.51-0.54 ms with what they bring on (1.77 in 377). The lists' own steps have no kind over 0.9 ms.
+
+## Copies refresh first only what they write in (`[written-only-1130]`, opus-memory's, 379)
+
+Build 20261130-0604-mem on 1db70db, image off, the jail scene of 350. AB in 15 s phases over `VICTORY_ROUND_WRITTEN_ONLY=1`, from 4,000 draws to the end. The title stalled in 93 % of the first half's seconds (median 10.0 ms) and 69 % of the later's (4.9), so few seconds passed the gate.
+
+**What it does.** A title copy or a placed copy done on the CPU refreshes first only the pending refreshes whose range it writes in, and the others stay pending. What was refreshed in front and is written now loses that mark. A destination shown at another address still ends the round. The copies read their sources from title memory on the CPU (`host/place.rs` `Placed::prepare`, the title copy's `copy_mapped`), so a pending refresh of a source does not change them.
+
+**Per frame, medians by phase:**
+
+| | Off | On |
+|---|---|---|
+| Rounds | 40.3 | 20.7 |
+| Ended by placed copies | 17.5 | 0 |
+| Copies left open | 0 | 23.2 placed, 3.3 title |
+| Refreshes they did first | 0 | 0.0 |
+| Rounds refreshing the heap: in front, placed, other | 7.9, 1.6, 1.7 | 7.8, 0, 0 |
+| Their wall | 8.2 ms | 7.7 |
+| All rounds' wall | 12.1 ms | 11.0 |
+| The lists' steps (in front, own, last flush) | 24.1 (11.6, 8.2, 0.7) | 23.0 (12.7, 6.3, 0.1) |
+| Worked, gated (seconds) | 46.6 (7) | 44.5 (2) |
+
+- **It cuts what was asked.** Half the rounds are gone. The heap is refreshed only in front of each submission now (6.9 ms apart against 4.7). The lists' steps went down 1.1 ms a frame.
+- **The heap's refresh is not halved.** The rounds in front take up what the placed copies' rounds did (6.7 to 7.7 ms of wall): the title writes the same bytes, and they are refreshed later instead.
+- **The picture.** The shots with it on (wait002, wait004, wait006, wait008) are as the others.
+- **The counter's ends.** With it on, the rounds "after a title copy" went from 1.1 to 4.0 a frame, and "otherwise" from 5.0 to 0. This is the batch's first `ending`, never replaced now that no copy ends a round; they are the last flushes.
+**380, the same AB without the round counters (same build): confirmed.** The title stalled in 29-30 % of seconds (median 0.4 ms), so many seconds passed the gate:
+
+| | Off | On |
+|---|---|---|
+| Frame, gated | 46.6 ms | 44.9 |
+| Worked, gated (seconds) | 45.2 (21) | 43.5 (17) |
+| The lists' steps, all seconds | 24.2 | 22.4 |
+| Rounds | 39.8 | 20.1 |
+
+- **The gain:** about 1.7 ms a frame on the submitting thread, and as much on the frame.
+- **The picture:** the shots with it on (wait002, 004, 006, 008) are as the others.
+- **Now an NVIDIA default** (`crate::switch::NVIDIA_DEFAULTS`), off elsewhere; `VICTORY_ROUND_WRITTEN_ONLY=0` turns it off. It is shared logic, and this PC cannot test AMD.
+
+## Why the heap is refreshed so often (`[why-heap-1130]`, opus-memory's, 378)
+
+Build 20261130-0549-mem on 1db70db, image off, the jail scene of 350, no AB, counters only. The title stalled less than in the runs before: 33 % of the first half's seconds (median 0.5 ms), 22 % of the later's (0.3).
+
+**What ends the rounds that refresh a big copy** (64 MB or more: the view heap), a frame, three lines at 2/5, 3/5 and 4/5 of the run:
+
+| Ended by | Rounds | Their wall |
+|---|---|---|
+| In front of a submission's steps | 8.5-9.7 | 5.6-7.2 ms |
+| A placed copy | 2.2-3.4 | 1.1-2.1 |
+| Otherwise (the last flush and such) | 1.8-2.0 | 0.3 |
+| A title copy | 0-0.5 | 0.0 |
+
+- **How often.** About 13 such rounds a frame, 3.4-3.5 ms apart on average. Their refreshes copied 12-14 MB a frame of the heap.
+- **The rounds in front** come once per submission (16-18 a frame) and refresh what its steps read. They are most of it.
+
+**What the copies that end a round write** (title and placed copies done on the CPU, `Batch::title_copied`):
+- **Placed copies.** 23-25 a frame ended a round, with 33-196 refreshes pending each. Only 0.02-0.05 of those pending refreshes a copy were in what it writes. None wrote in the heap's pending refresh, though 17-18 a frame had it pending. None was shown at another address.
+- **Title copies.** 1.6-4.5 a frame, with nothing pending.
+- **So a round is ended for one refresh in some twenty copies.** 358-359's `VICTORY_REFRESH_PAST_COPIES` left a round open only when no pending refresh at all was written in. Left open, the pending refreshes pile up, and a later copy writes in one of them, so it left only about 5 a frame open.
+
+**The cut:** a copy refreshes first only the pending refreshes it writes in, and leaves the rest pending, the heap's among them (`VICTORY_ROUND_WRITTEN_ONLY`, 379, `[written-only-1130]`).
+
+## The lists' own steps by kind (`[step-kinds-1130]`, opus-memory's, 377)
+
+Build 20261130-0533-mem on 1db70db, image off, the jail scene of 350, no AB, counters only. Each step of `HostList::run_deferred` was timed with the refreshes it brought on. The title stalled in 29 % of the first half's seconds (median 0.5 ms) and 81 % of the later's (8.7).
+
+**No kind is large.** The steps took 7.7-7.8 ms a frame, and their kinds add up to 5.8-6.2. The rest is the loop itself, and the timer's own two clock reads at some 30,000 steps a frame [EST about 1.5 ms]. Later half, a frame:
+
+| Kind | ms | Steps |
+|---|---|---|
+| Placed copies (with the rounds they end) | 1.77 | 25 |
+| Textures finished at the end | 1.02 | 226 |
+| Shader writes (that copy's refresh, the snapshot) | 0.97 | 452 |
+| Our steps on the host | 0.89 | 125 |
+| Refreshes noted | 0.72 | 18,855 |
+| Fills | 0.43 | 10,635 |
+| Title copies | 0.29 | 3 |
+| Textures noted | 0.10 | 396 |
+
+- **None reaches 2 ms**, opus-worker's bar for what to study. That bar does not close cheap cuts: the placed copies (1.77 ms, mostly the refresh rounds they end) and the textures finished at the end (1.0-1.5) are still to be looked at for one.
+- **The submitting thread is now spread thin.** Past the refresh rounds (about 11 ms a frame, the heap's guards and bytes at each round), no part of it is over 6 ms, and none of those parts has a part over 2.
+
+## Planning the steps done on the card, by part (`[steps-parts-1130]`, opus-memory's, 376b)
+
+Build 20261130-0514-mem on 1db70db, image off, the jail scene of 350, no AB, counters only. The title stalled in 70 % of the first half's seconds (median 7.4 ms) and 62 % of the later's (3.0). (376 before it ran the build before, as this one did not compile; it is void.)
+
+**No large part.** The planning took 2.4 ms a frame on the submitting thread (1.2 to 3.4 between the quarters of its lines). 368's 4.4 was a heavier stretch. No part is over 0.6 ms, a frame in the later half:
+
+| Part | ms |
+|---|---|
+| The steps and their plan (`does_of`, `plan`) | 0.58 |
+| The list recorded | 0.51 |
+| The slots (`constant_slot`, on 8 threads from 256 steps) | 0.43 |
+| What holds their bytes (`holder`, `mapped`) | 0.33 |
+| The refreshes (12 a frame, 76 MB looked at) | 0.18 |
+| Whether in the way | 0.10 |
+| What was written, taken from the line | 0.02 |
+
+- **Calls.** 16 calls a frame; 6-7 of them took steps, 2,550-2,800 steps in all (fills of the heap's constants into slots, nearly all).
+- **No lever seen.** No part is over 0.6 ms, under even 1.5 ms. The steps do what waiting for flights would otherwise cost.
+
+## A refresh's pieces side by side (`[inflight-1130]`, opus-memory's, 374)
+
+Build 20261130-0438-mem on 1db70db, image off, the jail scene of 350. AB in 15 s phases, from 4,000 draws to the end, over two switches:
+- `VICTORY_REFRESH_SPLIT=4` (bit 1): a round's refreshes cut into 4 MB pieces, as in 369.
+- `VICTORY_REFRESH_INFLIGHT=1` (bit 2): `copy_stale` lets go of the copy's `copied` lock once its pages are noted, notes their range in flight, and takes the bytes. Every other look at `copied` waits while any range of that copy is in flight, as long as it waited for the lock before; a refresh waits only for an overlapping range.
+
+No crash, no device removed. The title stalled in 68 % of the first half's seconds (median 5.2 ms) and 31 % of the later's (0.5). The shots with both on (wait001, wait005, wait009) are as the others.
+
+| Per frame | Neither | Split | In flight | Both |
+|---|---|---|---|---|
+| Rounds' wall | 10.93 ms | 14.79 | 11.45 | 12.82 |
+| Their jobs on all threads | 26.4 | 43.4 | 29.4 | 35.1 |
+| Each round's longest job, summed | 7.50 | 7.95 | 7.96 | 6.16 |
+| Of it, the walk (waiting for `copied`) | 0.11 | 2.58 | 0.12 | 0.20 |
+| The last job (us) | 276 | 166 | 259 | 112 |
+| Worked, gated (seconds) | 42.0 (10) | 45.4 (8) | 43.5 (6) | 42.4 (10) |
+| Refreshes cut into pieces | 0 | 161 | 0 | 149 |
+
+- **The lock was 369's loss.** With the split alone, the pieces waited for `copied` (the walk, 2.58 ms). In flight, that wait is gone (0.20), and the long pole shrank (the last job 276 us to 112).
+- **The pieces cost more than they free.** Cut at 4 MB, some 150 refreshes a frame are cut, not only the heap's. Each piece asks the write watch and puts guards back by itself. The jobs grew 8.7 ms a frame on all threads, and the wall still went up 1.9 ms.
+- **In flight alone** is about neutral (+0.5 ms of wall), within the phases' spread.
+
+**Pieces of 32 MB (375, same build, `VICTORY_REFRESH_INFLIGHT=1` throughout, AB over `VICTORY_REFRESH_SPLIT=32`): worse as well.**
+- **Fewer cut.** About 39 refreshes a frame were cut, against 149.
+- **Wall and jobs.** The rounds' wall went from 11.3 ms to 12.4. Their jobs went from 31.0 ms to 35.7 on all threads.
+- **The pole.** The last job went from 248 us to 175.
+- **Gated seconds.** The title stalled in 99 % of the first half's seconds and 72 % of the later's. No second with the split passed the gate; worked was 47.3 ms without it (5 seconds).
+
+**Closed.** Cutting a refresh costs more than the long job it shortens, with or without the lock. `VICTORY_REFRESH_SPLIT` and `VICTORY_REFRESH_INFLIGHT` stay off. The heap's job is the guards put back on what the title wrote, and the bytes it wrote, at each round. The levers left are fewer refreshes of it a frame, or less of it written.
+
+## Asking only since the last whole taking (`[refresh-since-1130]`, opus-memory's, 373)
+
+Build 20261130-0426-mem on 1db70db, image off, the jail scene of 350. AB in 15 s phases over `VICTORY_REFRESH_SINCE=1`, from 4,000 draws to the end. The title stalled in 99 % of the first half's seconds (median 16.2 ms) and 56 % of the later's (2.2), so 6 and 3 seconds passed the gate.
+
+**Flat, off.** The list was not the cost.
+- **The list.** Off, 1,240 askings a frame listed 28 pages each. On, 925 of 1,280 asked since a whole taking and listed 2 each.
+- **The asking.** Of the rounds' longest jobs it took 2.44 ms a frame off and 2.28 on. Their wall was 11.2 ms off and 11.6 on.
+- **Where the asking goes.** The rounds line says it: of the longest jobs' 9.2 ms a frame, 1.7 ms changed protections (the write guards put back on the blocks the title wrote), no time went to kernel askings, and 0.06 ms to waiting for the guards. The guards must be back before the bytes are read, or a write during the copy goes unseen. This is the cost of the title's writes, not of the asking.
+
+**What is left of the heap's job:** the guards put back (about 1.7 ms) and the take (about 3 ms), in one job per round. Both are split by bytes. 369 split the job, and the pieces queued on the copy's one `copied` lock, which `copy_stale` holds through the take. The next step is a record of the ranges being taken, which only an overlapping refresh waits for. Then a split heap's pieces run side by side.
+
+## One asking for a refresh's gaps (`[ask-once-1130]`, opus-memory's, 372)
+
+Build 20261130-0413-mem on 1db70db, image off, the jail scene of 350. AB in 15 s phases over `VICTORY_REFRESH_ASK_ONCE=1`, from the first frame of 4,000 draws to the end. The title stalled less than in 369-371: 65 % of seconds in the first half (median 3.7 ms), 36 % in the later (0.4).
+
+**Flat, off.**
+- **How rare the gaps are.** About 270 refreshes a frame touch ranges flights may write, but they leave only about 32 gaps in all: most lie wholly inside such ranges. Only 6-8 a frame have two gaps or more, so only they were asked once.
+- **The asking stayed.** The rounds' longest jobs asked the write watch 2.8 ms a frame off and 2.9 on. The rounds' wall was 11.6 ms off and 11.9 on.
+- **Worked, gated:** 45.5 ms off (18 seconds), 44.3 on (12 seconds).
+
+**What 371's "else" was.** The textures' refreshes are timed outside `Shadow::update_free`, and their 2.0-2.4 ms a frame as longest jobs match it. The view heap's refresh as each round's longest job is then:
+- its asking of the write watch, about 2.8 ms a frame;
+- its take, about 2.7 ms;
+- about 11 refreshes a frame, some 250 us each in both parts;
+- the take is on several threads already, but its helpers are busy with the same round's other jobs.
+
+**The picture.** The player's eyes glow white in the jail's day room in a shot with the switch on (wait008). They glow the same in 368's and 370's shots at that place, from builds without it, so the switch did not cause it. It is a standing fault, not yet looked into.
+
+**What was tried next:** `VICTORY_REFRESH_SINCE` (373) asked only for the pages written after the range was last taken whole. It was flat: the list was not the cost (`[refresh-since-1130]`).
+
+## The long job named: the view heap's refresh (`[long-pole-1130]`, opus-memory's, 371)
+
+Build 20261130-0404-mem on 1db70db, image off, the jail scene of 350, no AB, `VICTORY_ROUND_COUNTS=1`. Each round's longest job was named by its copy and timed by part (`REFRESH_NS`, per thread, in `Shadow::update_free` and `copy_stale`). The title stalled in most of the first half (96 % of seconds, median 13.3 ms), in 36 % of the later (0.5).
+
+**Each round's longest job, summed a frame** (three lines at 2/5, 3/5 and 4/5 of the run):
+
+| | 2/5 | 3/5 | 4/5 |
+|---|---|---|---|
+| In all | 6.11 ms | 8.79 | 8.63 |
+| Asking the write watch | 2.08 | 3.07 | 2.39 |
+| The walk of pages (`copied` held) | 0.10 | 0.17 | 0.13 |
+| The take | 2.14 | 3.08 | 3.89 |
+| The aliased look and the check | 0.00 | 0.00 | 0.00 |
+| Else (outside `update_free`) | 1.79 | 2.47 | 2.21 |
+| The copy at 0x25a90000 (178 MB range) | 3.93 in 7.6 rounds | 6.11 in 10.8 | 6.10 in 12.9 |
+| Textures | 1.55 in 4.5 rounds | 2.35 in 5.0 | 2.03 in 4.3 |
+| Any other copy | 0.20 or less | 0.08 or less | 0.17 or less |
+
+- **One copy sets the rounds.** The copy at 0x25a90000, refreshed in a 178 MB range (the title's view heap, by its size), is the longest job of 8-13 rounds a frame: 4-6 ms of the rounds' 11 ms wall.
+- **Where its time goes.** Its walk of pages is nothing. Its take is already on several threads. Its asking of the write watch (2-3 ms a frame) and "else" (2 ms) are where it spends.
+- **Why it asks so often.** `Shadow::update` cuts a refresh around the ranges flights in the air may write (about 1,100 at a time in 368). Each gap is an `update_free` of its own, with its own asking.
+- **The next lever tried:** one asking for the span, each gap's pages taken from it (`VICTORY_REFRESH_ASK_ONCE`, 372): flat, as the gaps are few (`[ask-once-1130]`).
+
+## Refresh rounds by thread: helpers wake fast; one long job sets each round (`[round-wake-1130]`, opus-memory's, 370)
+
+Build 20261130-0355-mem on 1db70db, image off, the jail scene of 350, `VICTORY_CARD_TOUCHED` on by the NVIDIA default. AB in 15 s phases over `VICTORY_WIDE_SPIN=50` (bit 1) and `VICTORY_ROUND_LONGEST_FIRST=1` (bit 2), from the first frame of 4,000 draws to the end. The title stalled in most seconds (95 % in the first half, median 9.9 ms; 66 % in the later, 3.0), so few seconds passed the gate. Medians a frame by phase follow.
+
+**Where a round's time goes** (both off):
+- **Rounds.** 16.9 rounds a frame ran on the submitting thread alone (0.18 ms in all); 22.6 were put out on the kept threads.
+- **Wall against work.** Those 22.6 rounds took 11.4 ms of wall for 29.9 ms of jobs: 1,500 jobs, about 66 a round.
+- **The submitting thread** did 294 of the jobs, 6.2 ms of them (a fifth of the time).
+- **The helpers.** A round has five kept threads; 3.3 of them took a job. The first helper began 23 us after the round was put out, each 46 us on average. In 1.9 rounds a frame no helper took any.
+- **The last job.** Each round's last job to end ran 286 us on average, of a wall of about 500 us. It ended 117 us after the submitting thread's last job, and 18 us before the round ended.
+- **So** about 6.5 ms of the 11.4 ms wall is one long job per round. The helpers are not late, and the submitting thread does not wait for them long; it waits for that job.
+
+**Both switches flat, off:**
+
+| | Neither | `WIDE_SPIN` | `LONGEST_FIRST` | Both |
+|---|---|---|---|---|
+| Rounds' wall | 11.36 ms | 11.50 | 11.75 | 10.88 |
+| Their jobs | 29.9 | 30.6 | 31.6 | 28.9 |
+| First helper after the putting out | 23 us | 20 | 27 | 25 |
+| The last job | 286 us | 260 | 267 | 251 |
+
+- Spinning between jobs takes 3 us off a wake of 23.
+- Longest first goes by the range's bytes, and a job's time does not follow them: each round's longest looked at about 26 MB and copied 0.34 MB.
+
+**What is next:** naming the copies whose refreshes are the long jobs, and where their time goes (the walk of pages under `copied`, the protections, the take). If it is one copy's refresh, then `copy_stale` holding `copied` through the take is what keeps its pieces from running side by side (`[split-again-1130]`). A lock per range of pages would then cut the pole, where more pieces did not.
+
+## Refreshes cut into pieces again, after the deadlock's fix (`[split-again-1130]`, opus-memory's, 369)
+
+Build 20261130-0342-mem on 1db70db, image off, the jail scene of 350, `VICTORY_CARD_TOUCHED` on by the NVIDIA default. AB in 15 s phases over `VICTORY_REFRESH_SPLIT=4`, from the first frame of 4,000 draws to the end.
+- **No crash.** The deadlock that crashed 360 and 361 is gone with 1db70db.
+- **Stalls.** The title stalled in most seconds: 94 % in the first half (median 9.9 ms), 68 % in the later (3.2). No second with the split on passed the gate.
+
+**Medians a frame, by phase:**
+
+| | Split off | Split on (159 refreshes cut) |
+|---|---|---|
+| The lists' steps on the submitting thread | 20.6 ms | 24.4 |
+| Their refreshes | 12.1 | 15.3 |
+| The rounds' jobs on all threads | 29.5 | 45.9 |
+| Each round's longest job, summed | 7.95 | 7.42 |
+| The submitting thread's own share | 6.25 | 8.33 |
+| Its wait for the last helper | 2.98 | 2.33 |
+| The rounds' wall | 11.4 | 14.7 |
+| Worked, all seconds | 40.5 | 43.9 |
+
+**Worse, off for good.**
+- The pieces made each round's longest job only 0.5 ms shorter, and added 16 ms of work on all threads.
+- A copy's refresh holds its `copied` lock from the walk of its pages through the take (`Shadow::copy_stale`), so pieces of one copy wait for each other inside their jobs. The take is already on several threads for runs of 1 MB and more (`Shadow::take_all`).
+- Nor does the longest job hold the round up: 7.4-8.0 ms summed over 40 rounds against a wall of 11.4. The wall is the submitting thread's own share (6.3 ms, a fifth of the jobs, where an even share would be an eighth) and its 3 ms wait for the last helper.
+- So a lock per range of pages, which would let one copy's pieces run side by side, has no long pole to cut here.
+
+## Sends straight from the CPU sides, sized (`[in-air-1130]`, opus-memory's, 368)
+
+Build 20261130-0330-mem on 1db70db, image off, the jail scene of 350, no AB, `VICTORY_CARD_TOUCHED` on by the NVIDIA default. Figures are medians a frame over the later half. The title stalled in most of the first half (93 % of seconds over 1 ms, median 9.4), in 50 % of the later (1.0).
+
+**The question.** The take copies about 20 MB a frame out of the copies' CPU sides into the sends' own memory (2.8 ms on the submitting thread, 2.4 of it the copying). The copy exists because later submissions' refreshes write the same CPU sides before the card copies (`crate::host::send`). How much is so written?
+
+**What was counted.** At every noting of changed ranges, the bytes inside ranges that a send the card has not run yet took. The relay's record of each send's ranges was read against the host fence.
+
+**What it found.** 23.2 MB a frame were noted changed, and 1.25 MB of them (5 %) were in sends in the air.
+
+**Not taken further.**
+- A copy straight from the CPU sides would have to keep those 1.25 MB right. The notings come after the CPU side is written, so it would need a hook before every writer of a CPU side, or a wait for the card.
+- The most it could save is the take's 2.4 ms of copying [EST], less what keeping those bytes costs. That is about opus-worker's 2 ms bar, and a writer missed would break the picture.
+- The counter is now behind `VICTORY_IN_AIR_COUNT=1`: it cost the title bytes under flights' writes about 0.5 ms a frame (their noting 1.36 ms against 0.81-0.89 in 366-367).
+
+**The submitting thread in 368's later half**, the largest parts:
+
+| Part | ms a frame |
+|---|---|
+| Refreshes in front | 14.0 (rounds: own share 7.7, waiting for the last helper 3.9) |
+| Copies in the card's memory | 6.3 |
+| The lists' own steps | 6.2 |
+| Title bytes under flights' writes | 4.4 |
+| Planning steps done on the card | 4.4 |
+| Asking the write watch | 3.4 |
+| The lists' preludes | 3.2 |
+| Waiting for the heaps' records | 2.8 |
+
+## Only touched copies walked again, and only changed dwords with it (`[touched-changed-1130]`, opus-memory's, 367)
+
+Build 20261130-0241-mem on 1db70db, image off, the jail scene of 350.
+- **The AB.** It ran in 15 s phases over `VICTORY_CARD_TOUCHED=1` (bit 1) and `VICTORY_SEND_CHANGED=1` (bit 2), for 16 phases from the first frame of 4,000 draws.
+- **The look.** Then every switch was off, and `VICTORY_UPCOPY_CHECK=rest` made the look at rest.
+- **Stalls.** The title stalled a third of the seconds in the first half (median 0.5 ms), 48 % in the second (0.9).
+
+**Medians a frame, on the submitting thread:**
+
+| | Neither | `CARD_TOUCHED` | `SEND_CHANGED` | Both |
+|---|---|---|---|---|
+| The bucket | 11.57 ms | 7.84 | 11.80 | 10.26 |
+| The walk | 3.70 | 0.66 | 6.55 | 4.47 |
+| The take | 3.21 | 3.21 | 1.54 | 1.78 |
+| Ranges in copies shaders write | 17,000 | 15,300 | 122,300 | 143,200 |
+| MB in them | 19.4 | 20.0 | 3.8 | 4.3 |
+| Worked, gated (seconds) | 47.9 (6) | 49.1 (6) | 52.5 (6) | 52.2 (8) |
+
+**`VICTORY_CARD_TOUCHED=1`: holds, now on by default on NVIDIA.**
+- Twice now the bucket is 2.5-3.7 ms shorter (366, 367), the same ranges taken, and the picture right.
+- The frame's own figure did not settle, with 6-13 calm seconds per combination. Run 124 had found the frame flat, with fewer copies.
+
+**`VICTORY_SEND_CHANGED=1`: the picture breaks, off.**
+- **The time.** It takes 4 MB a frame instead of 20, and the take shortens by 1.5 ms. But its 120,000-140,000 ranges cost the walk more than that: 3.3 ms in the take's sort alone, and 0.7 in the relay's notes. The bucket was no shorter.
+- **The picture.** The main character's face and neck were blotched in a phase with both on. Her face and arms were pale and patchy 30 s after every switch was off, while the look at rest ran.
+- **Ruled out.** Shots of the same stretch after 365's phases (nothing but sorted lists before, the same look at rest) and after 366's (the touched walk) were right. Neither the look nor the touched walk did it.
+- **The look at rest** found the same as in 365: the card unlike the CPU's side only in write-combined copies whose shader writes stay on the card, and in the upscaler's own buffer. Title memory held the CPU side's value.
+- **Why** [inferred, not shown word by word]: there the CPU's side never learns what shaders wrote. When the title writes a word again with the value the CPU's side already holds (a clear, say), only changed dwords go up, so the shader's word stays on the card. Sent whole, the page puts the title's value back. This is the case the switch's own comment names for undeclared writes; `VICTORY_WC_NO_BACK` makes it one for declared writes too.
+- It is likely what broke tile1-0 as well. Not to be used with `VICTORY_WC_NO_BACK`.
+
+## Only touched copies walked, and the take shared out (`[touched-take-1130]`, opus-memory's, 366)
+
+Build 20261130-0241-mem, on 1db70db, image off, the jail scene of 350. AB in 15 s phases over `VICTORY_CARD_TOUCHED=1` (bit 1) and `VICTORY_TAKE_WIDE_KB=512` (bit 2), from the first frame of 4,000 draws to the end. The title stalled a third of the seconds (median 0.5 ms in the first half, 0.4 in the second).
+
+**The card bucket on the submitting thread** (medians a frame):
+
+| | Neither | `CARD_TOUCHED` | `TAKE_WIDE_KB` | Both |
+|---|---|---|---|---|
+| Frames read (lines) | 72 | 74 | 87 | 89 |
+| The bucket | 10.04 ms | 7.53 | 10.17 | 7.33 |
+| The walk | 3.33 | 0.58 | 3.45 | 0.64 |
+| The take | 3.04 | 3.20 | 3.09 | 2.97 |
+| The take's copies | 2.67 | 2.79 | 2.68 | 2.59 |
+| Takes shared out (of 10) | 2.1 | 2.1 | 3.8 | 4.1 |
+| Worked, gated (seconds) | 45.9 (6) | 47.2 (10) | 44.9 (11) | 39.1 (13) |
+| Worked, all seconds | 38.4 | 46.4 | 44.9 | 39.9 |
+
+**`VICTORY_CARD_TOUCHED=1`: the walk 2.7-2.8 ms shorter, the bucket 2.5-2.8 ms.**
+- The ranges taken were as many (about 13,000-21,000 a frame), so nothing was missed.
+- The frame's worked time does not show it clearly: the gated seconds are few, and the combinations differ more among themselves than the switch does.
+
+**`VICTORY_TAKE_WIDE_KB=512`: flat, off.**
+- Twice the takes were shared out among threads, and their copies took as long: 2.6-2.8 ms.
+- The take is bound by the bytes written into the sends' memory (about 20 MB a frame, about 7.5 GB/s), not by one thread.
+- The plan, the memory and the pairs are 0.4 ms together.
+
+## The walk inside, dirty lists kept in order, and what differs at rest (`[sorted-rest-1130]`, opus-memory's, 365)
+
+Build 20261130-0211-mem, image off, the jail scene of 350, `VICTORY_SEND_CHANGED` off throughout.
+- **The AB.** It ran in 15 s phases over `VICTORY_CARD_DIRTY_SORTED`, from the first frame of 4,000 draws, for 16 phases (`VICTORY_AB_PHASES=16`). Then every switch was off.
+- **The look.** `VICTORY_UPCOPY_CHECK=rest` made only the look at rest, after the phases.
+- **Stalls.** The title stalled in the first half: 64 % of seconds over 1 ms, median 2.4 ms. The second half: 33 %, 0.4 ms.
+
+**The walk inside** (medians a frame, the switch off; 16 walks):
+
+| Part | Time | Count |
+|---|---|---|
+| The take's sort and join | 0.25 ms | 147 copies taken, 13,000 ranges |
+| Noting what went (the relay) | 0.11 ms | |
+| Cutting (`card_split`) | 0.09 ms | |
+| Ranges noted, on every thread | 0.43 ms | 504 notings |
+
+- The walk took 3.7 ms in all. So about 3.3 ms of it is the walk over every copy in the card's memory, about 3,600 of them, 16 times a frame. The ranges are not what costs.
+- `VICTORY_CARD_TOUCHED=1` walks only the copies touched; it was flat when last measured, before the copies were this many.
+
+**`VICTORY_CARD_DIRTY_SORTED`: not a gain, off.**
+- The take's sort went from 0.25 ms to 0.04.
+- Noting on every thread went from 0.43 ms to 1.22: 158 out-of-order notings a frame were put in place, and 8 merged.
+- The bucket was 10.4 ms off and 11.0 on.
+- Worked, gated: 42.8 ms off (11 seconds) and 49.3 on (9 seconds); 40.5 and 50.9 over all seconds.
+
+**Correctness: settled.** Nothing writes the card's copies undeclared, and no CPU side is stale. What differs at rest is shader writes left on the card on purpose. The figures:
+
+**What differs at rest, with nothing on before** (two looks, 15.7 s each, 3,605 copies, 806 MB):
+
+| Kind of copy | Copies | Pieces | Words that differ |
+|---|---|---|---|
+| Write-combined, shader writes left on the card (`VICTORY_WC_NO_BACK`) | 43 | 1,637 | 23.3 million |
+| Declared as written | 1 | 322 | 5.2 million |
+| Never declared as written | 0 | 0 | 0 |
+
+- **The words.** In the 64 pieces looked at in title memory, every word but 21 holds the CPU side's value: the card holds what shaders wrote, and the title has not seen it. None has the CPU's side older than both.
+- **The one declared copy** is 0x261188a0000 (20 MB), a buffer the title's upscaler made in its own calls. `VICTORY_DLSS_FSR_TOO` / `VICTORY_FSR_OWN_ON_CARD` leave its shader writes on the card.
+- **So every difference is a write left on the card by design.** No undeclared writer and no stale CPU side was found.
+- **The earlier look.** In 364, "no shader was declared to write the buffer" (e.g. 0x9775e0000) came from the check's own record, which knew only the ranges seen since it began. The same buffers are write-combined copies left on the card.
+- **The risk stays the one `VICTORY_WC_NO_BACK` names.** Should the title's CPU read those results, it reads older bytes. A page the CPU writes there goes up whole over the shaders' bytes. The pictures were right.
+
+## The card bucket by part, and only changed dwords sent up (`[send-changed-1130]`, opus-memory's, 364)
+
+Build 20261130-0155-mem, image off, the jail scene of 350. AB in 15 s phases over `VICTORY_SEND_CHANGED`, from the first frame of 4,000 draws. `VICTORY_UPCOPY_CHECK=1` was the picture gate.
+
+**The check spoiled the timing.**
+- Its look at rest took 16.8-17.0 s every 4 s, so play frames ran 0.4-5.5 s.
+- Every figure below is from that run. The parts' proportions are a guide; their sizes are not the clean scene's.
+- The check is not for timed runs, as its own header says.
+
+**The bucket's parts** (medians a frame on the submitting thread, without the check's own record; about 16 calls a frame):
+
+| Part | `SEND_CHANGED` off | on |
+|---|---|---|
+| What changed (the walk: taking each copy's list, sorted and joined) | 3.44 ms | 6.51 ms |
+| The take (into the submission's memory) | 2.45 | 1.66 |
+| The rest (the plan of what comes back) | 0.92 | 1.18 |
+| Closed and sent | 0.70 | 0.46 |
+| The copies recorded | 0.62 | 0.53 |
+| Pulls and what goes up | 0.31 | 0.73 |
+| The list's reset | 0.27 | 0.17 |
+| The hash passes recorded | 0.25 | 0.33 |
+| Counts and barriers | 0.21 | 0.41 |
+| **In all, the check's record not counted** | **9.2** | **12.0** |
+
+- So the walk and the take lead. The hashes and the copies recorded are small.
+
+**`VICTORY_SEND_CHANGED`: not a gain.**
+- The bytes of copies shaders write went from 15.0 MB a frame to 3.7.
+- Their ranges went from 60,000 to 123,000, and the walk that sorts them doubled.
+- It stays off. It is now AB-able.
+
+**The picture.**
+- Shots from phases with it on and off are right: lit, the geometry whole. tile1-0's break did not come back.
+- The check at rest found 3,719 copies (806 MB) with 22.9-26.8 million words in 1,687-1,885 pieces not as the CPU's side holds them. The first look in the world came after the switch had been on, so no look has it off alone.
+- The buffers it names include write-combined ones that are not copied back by design (`VICTORY_WC_NO_BACK`, e.g. 0xaf4e70000 and 0xaf05f0000). It also names buffers no shader was declared to write, where the card holds values the title never wrote (0x9775e0000: card 0xffff0000, CPU and title 0). Neither is the switch's doing.
+- What the card holds there, a page sent up whole overwrites. With the switch, it stays.
+
+## Why the card copies' ranges are small, and gaps joined (`[card-join-1130]`, opus-memory's, 363)
+
+Build 20261130-0133-mem, image off, the jail scene of 350. AB in 15 s phases from the first frame of 4,000 draws, 360 s of play. The title stalled little: median title-side idle 0.8 ms, then 0.4 ms in the later half.
+
+**Where the ranges come from** (medians a frame with the switch off):
+
+| What noted them | Ranges | MB |
+|---|---|---|
+| The title's bytes under flights' writes (`Shadow::merge_under_writes`) | 18,000 | 0.57 |
+| Pages whole (a refresh's written pages) | 365 | 20.6 |
+| A landing's echo | 74 | 0.3 |
+| Dword runs | 28 | 0 |
+| Pulls, sent again, a landing's merge | 0 | 0 |
+
+- So the fragmentation is the dword runs the title changed inside ranges flights in the air may write: about 32 bytes a range.
+- The bytes are the written pages sent whole: about 56 KiB a range.
+
+**`VICTORY_CARD_JOIN_GAP=<bytes>` (4096): flat, off.**
+- **What it does.** At the take, gaps of at most that many bytes between a copy's changed ranges go up with them. Never across a range a flight not copied back yet may write, and not in a copy shaders store in undeclared.
+- **What it did.** It joined 6,170 gaps a frame for 0.1 MB more, and the ranges of copies shaders write went from 15,500 to 7,200 a frame.
+- **The bucket.** Copies in the card's memory took 10.9 ms off and 10.4 on. Our submitting thread worked 47.1 ms off and 47.4 on (gated, 19 and 16 seconds); 43.1 and 44.2 over all seconds.
+- So a range costs about 60 ns. The bucket's 10-11 ms is the 20 MB of whole pages and the walk, not the count of ranges.
+
+## Refreshes cut into pieces, and the caller waiting for a helper (`[split-wait-1130]`, opus-memory's, 360-362)
+
+Builds 20261130-0053-mem and -0101-mem, image off, the jail scene of 350. Both stay off.
+
+**`VICTORY_REFRESH_SPLIT=<MiB>`: dropped. With it the title crashed while loading.**
+- **What it does.** A refresh longer than that is cut, on 64 KiB lines, into pieces done side by side, and a round goes to the threads longest first. Textures are not cut.
+- **The crashes.** 360 and 361 crashed while loading, in the title's own code: a null write at the same address as 352-355. 361 crashed at once as the AB turned the split on.
+- **The pattern.** That makes 6 crashes in 6 runs where one copy's refresh was asked again (the aliased check, 352-355) or done in pieces on several threads (360-361). It had crashed there once in all the runs before. How our change leads to the title's write is not found.
+- **`VICTORY_AB_DRAWS=<n>`.** It starts the phases at the first frame of n draws, so switches stay off through loading. A single loading frame reached 3,000 draws in 361; 4,000 held in 362.
+
+**`VICTORY_WIDE_CALLER_WAITS=<us>` (362): flat.**
+- **What it does.** The caller of wide work spins, up to that long, until a helper has taken one of its jobs.
+- **362, 50 us:** frame-by-frame medians by bit.
+
+  | | Off | On |
+  |---|---|---|
+  | Rounds a frame | 39.8 | 39.8 |
+  | The submitting thread's own share | 6.6 ms | 6.3 ms |
+  | Its wait for the last | 3.0 ms | 3.4 ms |
+  | A round's wall, a frame | 11.5 ms | 11.4 ms |
+  | Waited for a helper | 0 | 0.7 ms |
+  | Worked, gated (16 and 13 seconds passed) | 45.1 ms | 44.8 ms |
+  | Worked, all seconds | 41.5 ms | 43.3 ms |
+
+- So what the caller does not do at the start, it waits for at the end.
+
+**The title's stalls come by the run.** By `scratchpad\stalls.py`, the share of play seconds with the title-side idle over 1 ms, and its median:
+- **Clean:** 325, 341, 342 and 356 had a median of 0.3-1.5 ms.
+- **Stalled:** 350 and 357-359 had 7-21 ms.
+- **Mixed:** 358's second half recovered (1.0 ms). 362 went from 6.0 ms in its first half to 0.4 in its second.
+- A later start helps only some runs. A longer play with the later half read does better.
+
+## The alias gap on the copies, and the title's idle threads (`[alias-pager-1129]`, opus-memory's, 352-357)
+
+All runs on build 20261129-2320-mem, image off, the jail scene of 350.
+
+**Copies stale where the title shows memory at a second address: not settled.**
+- **The check.** `VICTORY_REFRESH_CHECK=aliased` reads whole, after each refresh, every 64 KiB block the title also shows at another address. A block that differs from the copy is asked of the watch again.
+- **It crashed the title while loading.** All four runs with it on (352-355) crashed about 90 s in: a null write in the title's own code, at the same address each time. Only one other run had ever crashed there (20261128-122927-bvh). Two runs without it (356, 357) did not crash, one of them with the threads raised and one flipping them every 15 s. The suspect is re-asking the watch inside a refresh; that is not shown.
+- **What it saw before the crashes:** 3,059-4,474 such blocks a run, all during loading, and none stale with no write noted.
+- **The fix, ready, not measured:** `VICTORY_ALIASED_COPY=1` (off by default) copies such blocks at every refresh, whatever the watch says.
+
+**The title's idle threads raised (`VICTORY_TITLE_PRIORITIES`, now AB-able): flat.**
+- `scripts/play.ps1` keeps six of the title's threads at idle (`=0`), the streaming pager among them. Through `VICTORY_AB`, 13 threads are set again at each phase.
+- **356 (raised all run):** frame 45.8 ms, the card idle for the title 1.2 ms, the first submission 0.2 ms after a present. 350 kept play.ps1's setting: 53.5, 15.5 and 6.8 ms.
+- **357 (AB, 15 s phases):** raised 46.3 ms, the title idle 9.5, first submission 4.1; at idle 49.0, 8.2 and 3.5. The phases in play were 51.2, 56.0, 53.7 and 50.2 ms raised, against 54.9, 55.2, 49.6 and 49.5 at idle.
+- So 356's clean figures were that run's, not the setting's: the title's stall (`baseline-drift.md`) comes and goes with or without it. play.ps1 is unchanged.
+
 ## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
 
 Fast sunroom path, 14:18 build, world frames of 500+ draws:
@@ -2619,6 +3456,11 @@ test AMD.
 - `VICTORY_MAP_THREADS=1` in the streaming stretch `[hitch-1129]` (167, in-run against 8): 60.5 % of the stretch's
   frames past 70 ms against 65.0 %, with the same phase means. The default 8 stays, though one thread is faster in a
   bench on this PC.
+
+- The card image, `VICTORY_CARD_IMAGE=1` `[image-1129]`: parked (350/351). The plan was cut from 58-75 ms to 20 ms a frame. The image saves about 11 ms a frame outside its plan, but its floor (about 9.5 ms plus an asking that cannot reach 0) is about the same size, so the most it can reach is break-even or a few ms. The card waits as long either way. The submitting thread worked 50.9 ms a frame with it against 42.1 without.
+- The heap born write-watched, `VICTORY_RHI_PORT=1` `[rhiport-1129]` (306, in-run against `VICTORY_RHI_GUARDS`):
+  about 13-16 ms per 1,000 draws either way, under the 10 ms rule. The declared-write cut (302): -0.7 ±1.7 ms.
+  The full form (`VICTORY_RHI_PULL`, 307, pulls running 15-18 MB a frame): flat, within about 2 ms.
 
 ## What is next
 
