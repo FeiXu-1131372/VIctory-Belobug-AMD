@@ -2464,6 +2464,339 @@ with no copy from about 300 to about 100 a frame at 12.02 fps (builder alone 13.
 (`VICTORY_BVH_SIZES_TRAP=1`, the size pages trapped) took them to 2.6-10.6 at 13.52, with 200 faults of about
 24 ms. The sun blocks stay with all three: the late sizes are not their cause. Both off.
 
+## The heap's memory machinery, rewritten (`[rhiport-1129]`, opus-memory's, runs 301-306): off
+
+`VICTORY_RHI_PORT` (option 3 of the memory direction), off by default, NVIDIA only. Brief, plan and log are in
+`F:\Dev\victory-data\briefs\memory-direction\` (`PROGRESS.md`). Run 306 was the direction's last run; it stops
+here under the 10 ms rule. Every figure is from this PC (RTX 5070 Ti), on the worktree `memory-direction`, on
+top of e10c0cb, with the base switches and `cache-memory-direction`.
+
+**Where the frame went, the starting point.** The 185 MB heap is section views of physical pages, and the
+kernel's write watch refuses those, so guards were the only way to find the title's writes. The timeline
+(timeline-163, all threads, per frame) puts the guard machinery at about 42 ms: faults 23.8, guard asks 6.8,
+`VirtualProtect` 4.9, guard-lock waits 6.6. The heap splits into five regions by the title's own protections
+(0x1004, 0x1404, 0x8404, 0x2404, 0x2004): the 174 MB buffer is region 3 (27 MB, the ring, no GPU bit),
+region 4 (47 MB, 0x2404) and region 5 (100 MB, 0x2004).
+
+**What was built, all off by default:**
+- `VICTORY_RHI_PORT=1|2`: xmem tells victory-gpu every allocation with the protection asked for.
+  - `=1` cuts the shaders' declared writes out of memory without the GPU-write bit 0x2000.
+  - `=2` only counts.
+- **The heap born write-watched (R1):** the split parts with GPU bits get private `MEM_WRITE_WATCH` memory in
+  place of views, with the pages' bytes (`victory-hle` `modules/xmem/watched.rs`). The kernel then finds the
+  title's writes with no guards.
+  - An alias or a 5th remap gives a part back to a view.
+  - DirectStorage writes are mirrored into the part.
+- `VICTORY_RHI_GUARDS`: the guards over the parts anyway, so one run compares the two finders.
+- `VICTORY_RHI_CENSUS=<s>`: 1,200 frames of guard faults by region and site.
+- `VICTORY_ALLOC_ALIGN=16`: the ring's pieces on 16 bytes.
+- **The full form,** `VICTORY_RHI_PULL`: blocks only the title's CPU writes go to the card's copies by
+  copy-queue pulls from the part opened in place, not through the CPU sides.
+  - Blocks we or the shaders write are never pulled.
+  - A part is let go before it is freed.
+
+**What is proven safe:**
+- 301 (`=2`): no missed write in any protection without the GPU bit, and 0 bytes of title copies into such
+  memory. No 64 KiB block anywhere is written by the GPU alone.
+- 305: no write-watch miss in the heap (the sampled refresh check's 3 stale warnings were 4 MB windows outside
+  it); no part given back.
+- 306: the picture was right into the corridor with the guard, in every phase (opus-worker's reading of the
+  shots, reported).
+- Tests on this PC:
+  - a split part is watched and keeps its pages' bytes; an unmap keeps them; an alias hands the part back to a
+    view with its bytes;
+  - a range across write-watched parts is the kernel's (`watch.rs`; it failed before the fix of 304);
+  - in place on WARP, write-watched memory opens as a heap, the card reads bytes written afterwards, and the
+    watch still sees writes.
+
+**Faults found, and what they were:**
+- **304 (about 1,000 ms a frame, 4 GB of copies a frame).** `GetWriteWatch` refuses a range across
+  reservations (error 87), and the 174 MB buffer spans three parts; the guards took only `MEM_MAPPED` memory.
+  So every refresh copied the buffer whole. Fixed: one ask per part (`rhi_port::private_parts`), and the guards
+  take the parts.
+- **305 (136 ms a frame).** I had tied the sampled refresh check (`VICTORY_REFRESH_CHECK`) to `=2`; it halves
+  the frame rate. Untied.
+- **While the card holds a part open as a heap, `VirtualProtect` inside it fails** (WARP probe: "read-only
+  inside the part false"). So pulls and guards can't share memory: pulls stay off while `VICTORY_RHI_GUARDS` is
+  on, and a guards phase first lets the parts go (`rhi_port::guards_close`).
+- **306: no pull ever ran.** The log shows "0 runs pulled … parts opened 0" in every phase. Two causes, both in
+  the log:
+  1. `OpenExistingHeapFromAddress` on a part (start 0x1d960000, 28 MB) gave E_INVALIDARG (0x80070057) on the
+     card. On WARP, memory reserved straight with `MEM_WRITE_WATCH` opens fine. These parts replace a
+     placeholder, and whether that or the driver makes the difference is not known.
+  2. `shader_writes` marks blocks never-pull before the cut, not after. The 9.8 GB a frame of declared writes
+     put 2,784 blocks of 64 KiB (174 MB, nearly the whole heap) out of reach in the first frames.
+
+  So 306's PULL phases measured the kernel path, and **the full form is unmeasured**.
+
+**What was measured:**
+- 302 (`VICTORY_AB=30`, cutscenes; the path missed the room):
+  - the cut: -0.7 ±1.7 ms;
+  - `VICTORY_ALLOC_TRUST`: -4.4 ±1.8 ms.
+- 306 (`VICTORY_RHI_PORT=1`, `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play, build
+  20261129-1622-mem, log `20261129-164211-306-rhipull.log`). Loaded phases, mean ms (draws a frame):
+
+  | Phases | First | Second |
+  |---|---|---|
+  | guards (today's path) | 62.9 (3,944) | 66.4 (5,286) |
+  | kernel | 55.2 (4,202) | 86.6 (5,196; a hitch, p90 134.6) |
+  | "pull" (in fact the kernel path, see above) | 63.0 (4,298) | 56.5 (4,314) |
+  | guards and pull (pull refuses: guards) | 48.8 (3,494) | 50.8 (3,258) |
+
+  - Per 1,000 draws all four sit at about 13-16 ms, at most about 5 ms apart (opus-worker's fit, reported).
+  - **The write-watched heap does not beat the guards by 10 ms** in this scene.
+  - 303 is no baseline: its play loop never ran (opus-worker).
+- Census (305, guarded phases): 257 guard faults a frame at 365 sites.
+
+**The full form, fixed and measured (307, reopened on the user's order "fix all the bugs that stop the fully
+written version from running end to end"):**
+- **The cause of 306's refusal, measured on the RTX 5070 Ti** (`inplace` test
+  `card_parts_made_each_way_open_as_heaps`, `VICTORY_TEST_ADAPTER=NVIDIA`):
+  - every way of making a part opens as a heap, and the card reads it: plain `VirtualAlloc`; xmem's split
+    placeholder replaced, watched or not; the placeholder released, then `VirtualAlloc` at its address;
+  - but **one read-only or `PAGE_GUARD` page anywhere in the allocation makes `OpenExistingHeapFromAddress`
+    fail with E_INVALIDARG**, and made read-write again it opens. 306 opened the ring just after a GUARDS
+    phase had left guards on it, and the refusal was cached for good.
+- **Fixes:**
+  - `pull_source` lifts the part's guards first (`watch::writing`; the blocks are then not known clean, so
+    nothing is lost);
+  - a refusal is retried each second and counted;
+  - never-pull is marked after the cut;
+  - the let-go no longer depends on the mode.
+- **Out of the game** (`rhi_port` tests `card_pulls_run_end_to_end` and `warp_pulls_run_end_to_end`, on the
+  card and on WARP, 3 passes in a row):
+  - a guarded part is opened;
+  - a copy-queue pull, the fence, the drawing queue's copy into the card's side and back to common, read
+    back;
+  - a CPU write, then a pull again with no call between;
+  - let go, then protectable; reopened and pulled.
+- **307** (build 20261129-1708-mem, log `20261129-171024-307-rhipull2.log`, `VICTORY_RHI_PORT=1`,
+  `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play):
+  - **The pulls ran:** 15-18 MB a frame in 720-911 runs as the pull line gave them, which read about five times too high (see `[image-1129]`): about 3-4 MB and 150-180 runs a frame [EST], 0 opens refused. The ring was opened once per pull
+    stretch (3 opens; 2 let go at GUARDS phases). The 2,352 never-pull blocks are regions 4-5, which the
+    shaders write.
+  - **The picture was right** in the corridor and the cell (my look at the shots).
+  - Loaded phases, mean ms (draws a frame):
+
+    | Phases | First | Second | ms per 1,000 draws |
+    |---|---|---|---|
+    | guards (today's path) | 55.4 (4,426) | 58.0 (5,295) | 12.5, 11.0 |
+    | kernel | 57.8 (5,286) | 57.3 (5,026) | 10.9, 11.4 |
+    | pull | 56.7 (4,365) | 55.9 (4,585) | 13.0, 12.2 |
+
+  - **Flat:** the means are within about 2 ms; per draw, pull is no better.
+  - **What it teaches:** taking 15-18 MB a frame of the ring off the CPU copy path does not move the frame. On
+    this scene, the copies' volume is not the wall.
+
+**Not worth it, as measured:** the declared-write cut; the heap born write-watched in place of guards; the full
+form (copy-engine pulls). All stay in the code, off by default, correct end to end.
+
+## The card image (`[image-1129]`, opus-memory's, runs 308-316): runs end to end, twice as slow
+
+`crates/victory-gpu/src/image.rs`, behind `VICTORY_CARD_IMAGE=1`. It is off by default, NVIDIA and the relay only, and untested on AMD. Every title buffer and window becomes a view of one 64 GiB reserved buffer on the card. Its 64 KiB tiles are mapped as the title uses memory. Each submission sends the CPU's changed dwords up through one scatter pass, and compares and lands the declared shader writes in one pass. opus-researcher's reply 8 sized it as the one lever of 10 ms or more [EST 12-15 ms off the frame]. The idea is xcl's (GPL-3.0, read only; no code taken).
+
+**Faults found, each fixed:**
+- **The write watch's page.** The watch answers in 64 KiB pages, and the plan read them as 4 KiB pages, so writes after the first send were never sent. The out-of-game test on the RTX 5070 Ti found it.
+- **Typed views past 2^27 elements (309, 311, 312: the device removed, "the application made a call that is invalid", about 48-70 s in).**
+  - A typed buffer view counts its first element from the start of its buffer, and the host takes at most 2^27 elements there.
+  - Views of the image itself past its first 512 MiB broke this. These were R32 views of 64-257 elements at image slots 2 and up.
+  - The fix: views are now made of a reserved buffer over their run of slots, its tiles mapped as the image's (`CopyTileMappings`, 58-61 such buffers).
+  - Bisected with `VICTORY_CARD_IMAGE_KINDS=buffers` (diagnostics): buffers alone failed too. The D3D12 debug layer was not installed on this PC then (0x887A002D), so it could not name the call. It has been installed since, with the user's approval (29 Nov, evening), so `VICTORY_D3D12_DEBUG=1` works now.
+- **Width and sizes.**
+  - A view's width was the image's 64 GiB, so the check that refuses a view past its buffer's end no longer refused anything. It is now the copy's own end.
+  - Two constant buffer sizes were cast to u32 from that width. They are now clamped.
+- **Write-combined memory (313: 1.22 fps).** Shader writes into write-combined memory were compared and landed, though copies leave them on the card (`VICTORY_WC_NO_BACK`). 313 declared 2.3-2.8 GB a frame and landed 440-550 MB. They now stay in the image.
+
+**Measured** (all with `VICTORY_AB=15,VICTORY_FSR_OWN_ON_CARD`, 120 s of play from the cell save):
+
+| Run | Build | Image | fps (ms a frame) | Draws a frame | Lists' steps, ms | Refreshes, ms | Copies in the card's memory, ms |
+|---|---|---|---|---|---|---|---|
+| 308 | 1734-mem | off | 19.36 (52) | 1,982 | 22.2 | 14.0 | ~11 (307: 11.3-12.0) |
+| 314 | 1810-mem | on | 9.59 (105) | 3,753 | 14.1 | 5.3 | 57.7 |
+| 315 | 1815-mem | on, 4 KiB parts | 10.42 (97) | 5,969 | 15.9 | 6.1 | 67.0 |
+| 316 | 1821-mem | on, reads in runs | 9.13 (111) | 5,531 | 12.9 | 4.1 | 74.8 |
+
+- **Not a like-for-like pair.** Each run's 120 s ended at a different place in the scene, so draws differ, and the frame grows about 6 ms per 1,000 draws (reply 8). The pair cannot alternate in-run, because a buffer becomes a view or a copy once.
+- **The buckets do say where the time went:**
+  - the per-copy bookkeeping fell as predicted: the lists' steps from 22-30 ms to 13-16, and refreshes from 14-18 ms to 4-6;
+  - the image's plan, counted under "copies in the card's memory", rose from about 11 ms to 58-75 ms on the submitting thread.
+- **A correction (19:30):** the image's line, and `crate::rhi_port`'s pull line, were written every 5 s but divided by the frames of the last second only. Their per-frame figures read about five times too high: in 321 the line gave the plan 530 ms a frame, and the submitting thread's own count gave 105-110 ms. Divide this section's line figures (plans, pages, MB, landing time), and the pull line's in `[rhiport-1129]`, by about 5. The submitting thread's buckets in the table were right. Fixed from build 1933-mem.
+- **What the plan does:** 83 plans a frame. They look at 67,000-81,000 pages of 4 KiB, which is 270-330 MB compared on the CPU against the reference. They send 48-62 MB, and land 12,000-20,000 pages (30-60 MB changed) in 190-280 ms on the landing thread.
+- **The picture is right** (316's shots).
+
+**The plan cut (321-326, builds 1832-1946-mem).** One change at a time, the newer ones switched in-run:
+- **Landings noted at 4 KiB** (`VICTORY_CARD_IMAGE_LAND_BESIDE`): through our view of the title's pages, about 7,800 pages a frame marked sent. Flat (319, 320, 321).
+- **The outside read's items:**
+  - the title's pages read into the ring and compared there, on the 6 under-threads;
+  - no 290 MB buffer, and no list per page;
+  - the watch asked outside the tiles' lock.
+  - The plan's compare fell to about 6 ms and its read to about 8, but asking stayed at 70-77 ms a frame (321, 322).
+- **`VICTORY_RHI_PORT=1` under the image** (319): no change to the asking.
+- **Asking the watch ahead for all of a plan's ranges** (`VICTORY_CARD_IMAGE_ASK_AHEAD`, 322 in-run): flat, -1.7 ms.
+- **The walk** (`VICTORY_CARD_IMAGE_SPARSE`, 323-324 in-run):
+  - Each plan walked every 4 KiB page of its ranges, 1.5 million a frame, for 12,000 looked at. The watch's answer names every page written since tracking began, not since the last send.
+  - Now each 64 KiB watch page keeps the asking as of which a plan checked all 16 of its pages, and is left out until written again. `freed` forgets it and marks the memory to be walked whole.
+  - 324: 69.1-71.2 ms on against 108.7-115.2 off, at like draws: **-42 ms**. 21,000 pages walked a frame. The plan is 34 ms: asking 17, reading 8, comparing 6.
+
+**The like-scene pair** (325 off, 326 on, build 1946-mem, back to back, the same save and keys, `VICTORY_FSR_OWN_ON_CARD=1`, no in-run switching):
+
+| | 325, image off | 326, image on |
+|---|---|---|
+| Frame | 20.61 fps, 49.1 ms | 12.64 fps, 79.5 ms |
+| Draws a frame | 2,200-5,100 | 3,000-7,000 |
+| Asking the write watch | 3.5-4.0 ms | 0.6-0.8 |
+| Under flights' writes | 2.3-4.3 | 0.5-0.6 |
+| Lists' steps (refreshes) | 18.0-22.5 (9.9-14.0) | 10.7-18.0 (3.8-7.5) |
+| Copies in the card's memory (the image's plan inside) | 10.0-11.6 | 29.6-52.3 (plan 37-38) |
+| On the GPU | 0.0-0.2 | 2.6-24.3 |
+
+- **The image's prize outside its plan is about 20 ms a frame on the submitting thread:** asking -3, under flights' writes -3, the lists' steps -7, and the old card copies' ~10 ms.
+- **The plan costs 37 ms,** the landing 37-39 ms on its own thread, and the card 3-24 ms of its scatter and compare.
+- **The image is 30 ms a frame slower, as of 326.**
+- **To be a gain, the plan must fall to about 5 ms** and the card's part must stay small. The plan's asking (17-20 ms) still reads every watch note of each range, and its read (8 ms) runs on one thread.
+
+**After the pair (327-330, builds 2000-2017-mem):**
+- **The read on the compare threads** (327 in-run; from build 20261129-2110-mem always so, each page read under its lock): the plan's read and compare fell from 9.7-12.8 ms to 6.3-7.3. The frame was flat, so the plan no longer bounds it.
+- **The asking, split (327):** the kernel asked ahead about 2 ms, the watch's answers 4.5-5.5, the 4 KiB parts 0.05, and the walk itself 7-8.
+- **The landing is real, not a units mismatch.** 326 landed 11.6-12.1 MB a frame of changed dwords. 325 (image off) put back about 3 MB: `VICTORY_EXACT_BACK` 2.3-3.0 MB plus 0.4-0.5 MB landed.
+  - 328's census by 1 MiB of title memory: about 117 MiB, none above 0.9 MB, the same regions every frame.
+  - 329 (`VICTORY_CARD_IMAGE_KINDS=buffers`): 62.3 ms a frame and 7.4-7.6 MB landed, so the windows carried about 4.5 MB.
+  - Ruled out:
+    - the picked writes (`VICTORY_PICKED_WRITES` is off);
+    - title memory in place (`VICTORY_INPLACE` is off);
+    - the title's copies at their place being landed twice (330, in-run: flat, taken back out).
+  - The cause is open.
+- **The card's wait:** the compare writes about 4 KB of results per changed page into the PC's memory, where `[importprobe-1129]` measured the card's stores at about 0.2 GB/s. It scales with the landing above. Writing them in video memory needs a copy of a size known only after the pass, so it is not built.
+
+**Three in one run (331, build 20261129-2031-mem, in-run AB, 15 s phases):** the player was in another room than in 330, so only phases within 331 compare (p90 200-350 ms in every phase).
+- **Results on the card** (`VICTORY_CARD_IMAGE_RESULTS_ON_CARD`): the compare writes a buffer in video memory, a small pass sets one predicate per piece, and predicated copies bring back only the pieces that hold entries. Medians were 94-98 ms with it and 99-109 without, about -8 ms (noisy). It stays on with the image. Its cost: about 1 GB more of video memory kept for results, because results are sized for every declared page.
+- **Asking since the range's last plan** (`VICTORY_CARD_IMAGE_SINCE`): no gain. The answers took 5.7-8.2 ms (327: 4.5-5.5), because the journal still reads every note and only the answer is cut. It is now opt-in (`=1`).
+- **The landing, by view:**
+  - buffers 11.3-11.7 MB a frame, windows none, outside any view 0.05;
+  - by size: under 64 KiB 0.6 MB, 64 KiB to 4 MiB 8.5-8.9 MB, 4 MiB and up 1.9-2.6 MB;
+  - the buffers that land most, 0.4-0.9 MiB each with one declared range, land nearly their whole size every frame;
+  - the image also sends 8.2-11.6 MB a frame up, so the CPU and the shaders rewrite about as much as each other.
+
+  The old path's put-back compares the shader's bytes with title memory as it is now, and put back about 3 MB in 325. Why it puts back so much less for these buffers is still open.
+
+**Landing and asking (332-333, builds 20261129-2041 and -2101-mem):**
+- **332** (in-run AB over `VICTORY_CARD_IMAGE_LAND_SAME` and `VICTORY_CARD_IMAGE_LAND_SPREAD`):
+  - 72.9 ms a frame;
+  - the card's wait is gone (0-0.4 ms) with the results on the card;
+  - the landing took 12-17 ms for 1.2-4.1 MB, and skipping dwords title memory already held left out about 2 MB;
+  - both switches were within noise.
+  - **The picture was wrong** at the play shot: purple blocks and speckled tiles in the shower room.
+- **333** (in-run AB over `VICTORY_CARD_IMAGE_QUEUE`, a log of pages newly noted by the write watch's journal): flat.
+  - The plan walked only about 1,100 watch pages a frame, but its asking stayed at 17-34 ms. Asking the watch range by range costs 5-11 ms even with no list returned, and the walk over about 19,000 4 KiB pages costs the rest.
+  - Every declared range was already covered by a refresh (0.0 MB outside), so asking for the declared ranges adds nothing.
+- **Stale pages** (`VICTORY_CARD_IMAGE_CHECK=1`, 333): each plan compared a sample of the pages it took as unchanged since their send with title memory.
+  - Of about 190 pages sampled a frame, 0.03-0.16 differed, with the queue on and off alike.
+  - Many differed in every dword.
+  - The image holds stale pages. This fault is the likely cause of the wrong pictures, and it must be fixed before any timing counts.
+
+**The stale pages fixed, and a fair pair (334-336, builds 20261129-2110 and -2121-mem):**
+- **The fault:** the plan read each title page before taking the page's lock. A landing between the read and the compare left the reference holding the card's bytes while the read held the title's old ones, and those went up as the title's own change. Found in Neon's review and confirmed in the code.
+- **The fix:** each page is now read under its lock.
+- **The check after the fix:**
+  - 334: 0.01-0.05 of about 190 sampled pages a frame still differed;
+  - 336 asked the watch again for each such page, and every one had been written by the CPU after the plan's asking. That is not a fault: the next plan sends it;
+  - 336 found no stale page in any of its 38 readings.
+- **The pictures** were right in 334, 335 and 336, including the shower room that was wrong in 332.
+- **Other fixes in the same builds:**
+  - barriers before the scatter and after the compare;
+  - landings give back without the plan's lock;
+  - the relay leaves the image's views alone;
+  - results sized at four times the peak (2,609 entries) instead of every declared page;
+  - buffers only by default.
+- **A corrected figure:** the `VICTORY_EXACT_BACK` line divides by one second's frames on a 5-second line, like the image's lines did, so 325 put back about 0.46-0.6 MB a frame, not 2.3-3.0.
+- **The pair, same build and scene:**
+
+  | Run | Image | Frame | Readings | Submitting thread prepares | Copies | The image's plan | Relay waited for the card |
+  |---|---|---|---|---|---|---|---|
+  | 335 | off | 68.0 ms | +-6.7 % | 33-40 ms | 13-17 ms, 41-52 MB | | 18 ms |
+  | 336 | on | 79.5 ms | +-9.9 % | 37-44 ms | 7-10 ms, 19-25 MB | 23-24 ms (asking 13-14) | 20 ms |
+
+  The image is correct now but not a win: its plan costs more on the submitting thread than the copies it saves. Asking the write watch, range by range, is the larger part of the plan.
+
+**Why it is slow.**
+- The write watch's 64 KiB grain makes every page of a written watch page a compare. The journal does not know the 4 KiB parts here: `parts_written` answered whole pages, and 315 compared as many pages as 314.
+- Reading the pages in runs (316, one kernel call per run in place of one per page) did not move it. The cost is the compare and its bytes, not the calls.
+- **Verdict so far:** as built, the image is not a gain, and it stays off by default. That is not a verdict on the design: outside the plan, the submitting thread's work fell to about 17-19 ms at 5,500-6,000 draws, and the plan itself was written serially (one thread, a lock and a list made per page, 316 added a 290 MB zeroed buffer a frame). The plan is being cut first (below).
+
+**What is next, if it is pursued:**
+- the CPU's writes at 4 KiB grain (the kernel's own grain) into the image's plan;
+- or one plan per frame in place of one per submission;
+- or the compare on the card.
+
+Each is a design change of hours [EST], and none is measured.
+
+**Cut further, then parked (337-351, builds 20261129-2133 to -2255-mem, the jail scene of 325):**
+
+The plan was cut one cost a run. Each run was read by its own timers, because the frame
+figures of these runs swing with time the title spends waiting (see "Baseline" below).
+
+| Run | Build | What changed | What it did |
+|---|---|---|---|
+| 337 / 338 | 2133 | stop-loss pair; queue of new notes, askings joined | 59.7 off / 81.6 on; plan 28-32 ms |
+| 339 | 1946 (kept) | 337's scene on 325's exe | 62.2 ms: the off floor moved with the run, not the build |
+| 340 | 2149 | title frees told to the image; kept views' ranges as flying; queue opt-in | plan 23-27 ms; the asking split by timers |
+| 341 | 2155 | landed pages not marked sent; askings joined (AB) | joined: 395 askings a frame against 550, answers 4-5 ms either way: flat, opt-in |
+| 342 | 2217 | the compare reads through our view (AB) | about half the pages had one; comparing 8-10 against 6.5-10 ms: flat, opt-in |
+| 343 | 2223 | timers on every stretch | compare 32-44 ms on its threads (about 4 us a page), 7-11 wall |
+| 344 | 2229 | runs of pages read in one call under one lock (`READ_RUNS`, AB) | about 9 pages a call; at most 1 ms; kept on |
+| 345 | 2229 | asked since each range's last plan (`SINCE`, AB) | the walk 0.9-1.4 against 2.3-2.8 ms; the asking 10.5-13.3 against 13-14.2; now on |
+| 346 | 2239 | a stack profile | the plan 37 % of the submitting thread; a fifth of it in `pages_joined`'s sort |
+| 347 | 2245 | the run-finding sort | the asking 9.3-11.7 ms |
+| 348 | 2245 | queue against `SINCE` (AB) | answers 2.7-3.5 against 3.2-4.5 ms, the asking alike: `SINCE` stays |
+| 349 | 2255 | written pages under no flight sent whole (`SEND_WHOLE=1`, AB) | compare wall 5.2-7.2 against 8.1 ms; 22-27 MB a frame sent against 5 |
+| 350 / 351 | 2255 | fair pair, off then on (`SEND_WHOLE=1`, `CHECK=1`) | see below |
+
+**The pair (350 off, 351 on; medians over the play, 35-36 readings each).** The picture was
+right, and the check found no page stale in 35 readings.
+
+| | 350 off | 351 on |
+|---|---|---|
+| Frame | 53.5 ms | 59.2 ms |
+| Preparing | 35.6 ms | 41.7 ms |
+| Our submitting thread worked | 42.1 ms | 50.9 ms |
+| Copies | 13.8 ms, 47.6 MB | 8.0 ms, 20.2 MB |
+| The image's plan | - | 20.1 ms (asking 9.9, compare 5.6, lists 2.5, before the asking 1.4) |
+| The relay waited for the card | 17.7 ms | 18.1 ms |
+| The image's landing, on the relay | - | 12.7 ms |
+
+**Why it is parked: the cost is structural.**
+- **What the image saves outside its plan.** About 11 ms a frame on the submitting thread
+  (read by opus-worker from 350/351):
+  - the copies: 13.8 down to 8.0 ms (the buffers' 27.4 MB a frame);
+  - the asking for them: 4.1 down to 1.9 ms;
+  - the reads under shader writes: 2-3 down to 0.6 ms;
+  - the lists' steps: 23-27.5 down to 14-18 ms.
+
+  With a 20 ms plan, the net is +8.8 ms.
+- **What it gives back on the card.** Nothing measurable. The relay waits for the card as
+  long with the image as without (18.1 against 17.7 ms). What shaders write and the CPU then
+  reads was already small: about 0.5 MB a frame copied back.
+- **Its floor.** The compare that moves the written bytes into the ring (5.6 ms), recording
+  its lists (2.5) and its setup (1.4) come to about 9.5 ms. An asking that cannot reach 0
+  comes on top; it is 9.9 ms now, over about 15 plans a frame. That floor is about the size
+  of what the image saves.
+- So the most it could reach is break-even, or a gain of a few ms [EST], and it buys no card
+  time. It stays off by default (`VICTORY_CARD_IMAGE`).
+
+**A write-watch gap found on the way (not the image's).** The check's one stale page across
+338-348 was always 0xad23b0000. That physical page is mapped at seven other addresses, and it
+differed only in its first two dwords (title 16913 and 26, the reference 17936 and 5). The
+image never landed on it. The CPU wrote through another address, and no note reached this
+one, although `VICTORY_VIEW_GUARD` guards a page's views together. The copies' path uses the
+same watch, so it is likely exposed too. That is not checked yet.
+
+**Baseline (`baseline-drift.md`, opus-worker's).** The image-off frame went from 48.6 ms
+(325) to 60+ ms (339), on the same exe. Our submitting thread worked about 45 ms a frame in
+both. The difference is the card idle because the title had not submitted yet: 0.4 ms against
+15.1 ms a frame. It tracks title memory being remapped (texture refreshes read through the
+kernel, 6 against 53 a frame), and it comes and goes from run to run. Judge image on against
+off by the submitting thread's own work, not by the frame.
+
 ## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
 
 Fast sunroom path, 14:18 build, world frames of 500+ draws:
@@ -2619,6 +2952,11 @@ test AMD.
 - `VICTORY_MAP_THREADS=1` in the streaming stretch `[hitch-1129]` (167, in-run against 8): 60.5 % of the stretch's
   frames past 70 ms against 65.0 %, with the same phase means. The default 8 stays, though one thread is faster in a
   bench on this PC.
+
+- The card image, `VICTORY_CARD_IMAGE=1` `[image-1129]`: parked (350/351). The plan was cut from 58-75 ms to 20 ms a frame. The image saves about 11 ms a frame outside its plan, but its floor (about 9.5 ms plus an asking that cannot reach 0) is about the same size, so the most it can reach is break-even or a few ms. The card waits as long either way. The submitting thread worked 50.9 ms a frame with it against 42.1 without.
+- The heap born write-watched, `VICTORY_RHI_PORT=1` `[rhiport-1129]` (306, in-run against `VICTORY_RHI_GUARDS`):
+  about 13-16 ms per 1,000 draws either way, under the 10 ms rule. The declared-write cut (302): -0.7 ±1.7 ms.
+  The full form (`VICTORY_RHI_PULL`, 307, pulls running 15-18 MB a frame): flat, within about 2 ms.
 
 ## What is next
 

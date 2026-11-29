@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod watched;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -119,7 +121,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its
+            // protection says what the GPU does with it (`VICTORY_RHI_PORT`).
+            victory_gpu::title_memory_region(base as usize, size, asked);
+            // (And it may be given write-watched memory for its pages.)
+            watched::piece_asked(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -197,6 +203,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // What the GPU does with it (`VICTORY_RHI_PORT`).
+    if !at.is_null() {
+        victory_gpu::title_memory_region(at as usize, size, asked);
+    }
     at
 }
 
@@ -593,6 +603,9 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    /// Those of [`Physical::views`] that are write-watched memory of ours
+    /// with the pages' bytes, not views of them (`watched`).
+    private: std::collections::BTreeSet<usize>,
 }
 
 impl Physical {
@@ -1051,6 +1064,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             };
             view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         }
+        // Write-watched memory of ours that shows the pages: the same bytes.
+        watched::mirror(slice, *n, within, &data[done..done + k]);
         (within, done) = (0, done + k);
     }
     true
@@ -1094,6 +1109,11 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    // Not into pages that write-watched memory of ours shows (it would not
+    // see the bytes): `write_physical` does those.
+    if !watched::may_decode_in_place(slice, *n) {
+        return None;
+    }
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),
@@ -1972,7 +1992,12 @@ mod pool {
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
+    // Pages shown elsewhere in write-watched memory of ours: a view there
+    // first, so both addresses show the same bytes (`watched`).
+    let aliased = watched::before_alias(physical, &slice, len / PAGE);
+    let private = !aliased && watched::try_map(physical, base, len, &slice, own);
+    if !private && !show(base, len, &slice, own) {
+        watched::sync_private(physical);
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -1981,9 +2006,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     shown_mut().note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
-    // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    // What the range shows now, for the GPU side's in-place census (no view
+    // of the pages when write-watched).
+    if !private {
+        victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    }
+    victory_gpu::census_mapped(base, len, aliased);
     physical.views.insert(base, (len, slice));
+    watched::sync_private(physical);
     true
 }
 
@@ -2272,16 +2302,21 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             continue;
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
+        // (Write-watched memory of ours: its bytes back to the pages first.)
+        let gone = if watched::unmap(physical, at, size, &slice) {
+            1
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            counted(Call::Unmap, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        };
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
@@ -2293,6 +2328,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    watched::sync_private(physical);
 }
 
 // Views kept in the books alone (`VICTORY_SOFT_VIEWS`). After foxhound's

@@ -36,6 +36,8 @@ param(
     # and the layer, and room for the driver's compiler); below it a run is refused
     # with exit code 5, unless -Force.
     [double]$MinFreeCommitGB = 40,
+    # How long to keep checking for that commit before refusing (0: check once).
+    [int]$WaitCommitMinutes = 60,
     [switch]$Force
 )
 
@@ -59,7 +61,9 @@ if ($building.Count -and -not $Force) {
 # A claim on the next slot (busy.next, written by work that has priority) holds every
 # other run back until its owner has taken the lock and removed it.
 $next = 'F:\Dev\victory-data\busy.next'
-if ((Test-Path $next) -and -not $Force) {
+$claim = if (Test-Path $next) { [string](Get-Content $next -ErrorAction SilentlyContinue | Select-Object -First 1) } else { '' }
+# The claimant's own run goes: its claim names the run's label.
+if ($claim -and -not $Force -and -not ($Label -and $claim.Contains($Label))) {
     Write-Host "the next slot is claimed: $(Get-Content $next -ErrorAction SilentlyContinue | Select-Object -First 1)" -ForegroundColor Yellow
     exit 4
 }
@@ -88,6 +92,7 @@ if ((Test-Path $busy) -and -not $Force) {
         exit 4
     }
     Write-Host "taking over a stale lock: $who" -ForegroundColor Yellow
+    $staleLock = [string]$who
 }
 
 # A run needs commit to stand up: the title and the layer held 26.1 GB of their own on
@@ -97,10 +102,39 @@ if ((Test-Path $busy) -and -not $Force) {
 # lose by a restart. So this refuses to start on a machine that cannot hold the run.
 # (The counters are named in English; where they are not found the check is skipped.)
 if (-not $Force) {
-    $commit = Get-Counter '\Memory\Committed Bytes', '\Memory\Commit Limit' -ErrorAction SilentlyContinue
-    $limit = ($commit.CounterSamples | Where-Object { $_.Path -match 'commit limit' }).CookedValue
-    $used = ($commit.CounterSamples | Where-Object { $_.Path -match 'committed bytes' }).CookedValue
-    $freeGB = if ($limit) { ($limit - $used) / 1GB } else { $null }
+    # Memory use on this PC moves (ComfyUI loads and unloads models), so the check is
+    # polled every 15 s for up to -WaitCommitMinutes before the run is refused.
+    $waitUntil = (Get-Date).AddMinutes($WaitCommitMinutes)
+    $said = $false
+    while ($true) {
+        $commit = Get-Counter '\Memory\Committed Bytes', '\Memory\Commit Limit' -ErrorAction SilentlyContinue
+        $limit = ($commit.CounterSamples | Where-Object { $_.Path -match 'commit limit' }).CookedValue
+        $used = ($commit.CounterSamples | Where-Object { $_.Path -match 'committed bytes' }).CookedValue
+        $freeGB = if ($limit) { ($limit - $used) / 1GB } else { $null }
+        if ($null -eq $freeGB -or $freeGB -ge $MinFreeCommitGB -or (Get-Date) -ge $waitUntil) { break }
+        if (-not $said) {
+            Write-Host ("{0:N1} GB of commit free, {1} needed: checking every 15 s for up to {2} min." -f $freeGB, $MinFreeCommitGB, $WaitCommitMinutes) -ForegroundColor Yellow
+            $said = $true
+        }
+        Start-Sleep -Seconds 15
+    }
+    # Another program working the card (an image generator) slows every frame and spoils
+    # the figures (335: the relay waited 18-20 ms a frame for the card). Wait, the same
+    # way, for the card to be idle: two readings in a row under 15 % busy.
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($smi) {
+        $idle = 0; $saidGpu = $false
+        while ((Get-Date) -lt $waitUntil) {
+            $busyPct = [int]((& $smi.Source --query-gpu=utilization.gpu --format=csv,noheader,nounits | Select-Object -First 1) -as [int])
+            if ($busyPct -lt 15) { $idle++ } else { $idle = 0 }
+            if ($idle -ge 2) { break }
+            if ($busyPct -ge 15 -and -not $saidGpu) {
+                Write-Host "the card is $busyPct % busy with other work: waiting for it to be idle." -ForegroundColor Yellow
+                $saidGpu = $true
+            }
+            Start-Sleep -Seconds 5
+        }
+    }
     if ($null -ne $freeGB -and $freeGB -lt $MinFreeCommitGB) {
         Write-Host ("only {0:N1} GB of commit is free, and a run needs about {1} GB." -f $freeGB, $MinFreeCommitGB) -ForegroundColor Yellow
         Write-Host 'It would die on the start screens, as one did with 17 MB free. Restart the PC if it has been up for days, or raise the page file, then try again. -Force starts anyway.' -ForegroundColor Yellow
@@ -114,7 +148,11 @@ if ($Force) {
     # Taken only if absent, in one step: a build that took the lock between the check above
     # and here keeps it (00:43, 29 Nov: a run wrote over a build's lock a second after it).
     # A stale lock found above is removed first.
-    if (Test-Path $busy) { Remove-Item -LiteralPath $busy -Force -ErrorAction SilentlyContinue }
+    # Only the stale lock found above, and only if it is still that one: the wait for
+    # commit can be long, and a live lock taken meanwhile is not ours to remove.
+    if ($staleLock -and (Test-Path $busy) -and [string](Get-Content $busy -ErrorAction SilentlyContinue | Select-Object -First 1) -eq $staleLock) {
+        Remove-Item -LiteralPath $busy -Force -ErrorAction SilentlyContinue
+    }
     try {
         $lockFile = [System.IO.File]::Open($busy, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
         $lockBytes = [System.Text.Encoding]::UTF8.GetBytes($lockLine + "`r`n")

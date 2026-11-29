@@ -137,9 +137,32 @@ pub(super) unsafe fn send(
     host: &super::Host,
     drawing: &ID3D12CommandQueue,
     ranges: &[Range<'_>],
+    record: impl FnMut(usize, &ID3D12Resource, u64),
+) -> Option<Slot> {
+    let from: Vec<Pull<'_>> = ranges.iter().map(|&(card, offset, cpu, bytes)| (card, offset, cpu, offset, bytes)).collect();
+    // SAFETY: the caller's.
+    unsafe { send_from(host, drawing, &from, record) }
+}
+
+/// One range pulled from elsewhere: the card side, its offset, the source,
+/// the offset there, the bytes.
+pub(super) type Pull<'a> = (&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64);
+
+/// [`send`] of ranges whose source need not be the copy's CPU side, nor
+/// the same offset: the heap's write-watched memory the card reads in place
+/// (`crate::rhi_port`'s pulls). On the same queue, so [`pulls_done`] waits
+/// for these too.
+///
+/// # Safety
+/// As [`send`]; the sources stay readable until the copy queue is done
+/// with them ([`pulls_done`]).
+pub(super) unsafe fn send_from(
+    host: &super::Host,
+    drawing: &ID3D12CommandQueue,
+    ranges: &[Pull<'_>],
     mut record: impl FnMut(usize, &ID3D12Resource, u64),
 ) -> Option<Slot> {
-    let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
+    let total: u64 = ranges.iter().map(|r| r.4.next_multiple_of(256)).sum();
     if total == 0 || total > MOST {
         STATS[3].fetch_add(1, Relaxed);
         return None;
@@ -172,8 +195,8 @@ pub(super) unsafe fn send(
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
-            for &(_, offset, cpu, bytes) in ranges {
-                slot.list.CopyBufferRegion(&bounce, at, cpu, offset, bytes);
+            for &(_, _, source, offset, bytes) in ranges {
+                slot.list.CopyBufferRegion(&bounce, at, source, offset, bytes);
                 at += bytes.next_multiple_of(256);
             }
             slot.list.Close()?;
@@ -201,12 +224,26 @@ pub(super) unsafe fn send(
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
         record(i, &bounce, at);
-        at += r.3.next_multiple_of(256);
+        at += r.4.next_multiple_of(256);
     }
     STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(ranges.iter().map(|r| r.3).sum::<u64>(), Relaxed);
+    STATS[1].fetch_add(ranges.iter().map(|r| r.4).sum::<u64>(), Relaxed);
     STATS[2].fetch_add(ranges.len() as u64, Relaxed);
     Some(slot)
+}
+
+/// Waits until the copy queue has done every copy sent on it so far (none
+/// was ever sent: at once).
+pub(super) fn pulls_done() {
+    let (fence, sent) = {
+        let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(Some(q)) => (q.fence.clone(), q.sent),
+            _ => return,
+        }
+    };
+    // SAFETY: a fence of ours; a null event waits until the value is reached.
+    let _ = unsafe { fence.SetEventOnCompletion(sent, windows::Win32::Foundation::HANDLE::default()) };
 }
 
 /// A plan's slot, back once its submission has run.

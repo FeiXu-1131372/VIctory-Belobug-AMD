@@ -3176,7 +3176,7 @@ impl HostHeap {
         };
         let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: if gpu.is_multiple_of(256) { gpu } else { 0 },
-            SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min(((width - offset) & !255) as u32) } else { 0 },
+            SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min(((width - offset) & !255).min(0xFFFF_FF00) as u32) } else { 0 },
         };
         let cbv = if cbv.SizeInBytes == 0 { D3D12_CONSTANT_BUFFER_VIEW_DESC::default() } else { cbv };
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
@@ -4364,7 +4364,9 @@ fn constant_twinned(
     let cbv = if gpu.is_multiple_of(256) && room >= 256 {
         D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size).min((room & !255) as u32),
+            // (Clamped before the cast: a view of the card image has
+            // gigabytes after it, `crate::image`.)
+            SizeInBytes: constant_bytes(size).min((room & !255).min(0xFFFF_FF00) as u32),
         }
     } else {
         D3D12_CONSTANT_BUFFER_VIEW_DESC::default()

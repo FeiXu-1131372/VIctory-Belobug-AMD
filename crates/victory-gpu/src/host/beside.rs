@@ -352,6 +352,7 @@ impl UpList {
                     crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                    crate::rhi_port::moved(crate::rhi_port::UP, shadow.span(), ranges.iter().copied());
                     if self.own.is_none() && sides.before.is_some() && !ranges.is_empty() {
                         let raw = shadow.buffer.as_raw();
                         if !transitioned.contains(&raw) {

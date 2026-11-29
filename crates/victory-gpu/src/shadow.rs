@@ -107,6 +107,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// A view of the card image (`crate::image`, `VICTORY_CARD_IMAGE=1`):
+    /// the image offset of `start`. Nothing of its own to copy, compare or
+    /// copy back; its refreshes and shader writes are the submission's
+    /// (`crate::image::before`, `crate::image::land`).
+    image: Option<u64>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -136,6 +141,12 @@ struct Card {
     slot: u32,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// With `crate::rhi_port`'s pulls: the 64 KiB blocks of title memory
+    /// (from the copy's first) whose bytes went up pulled from title memory,
+    /// not through the CPU side, which may hold older bytes there.
+    stale: Mutex<Vec<u64>>,
+    /// Whether any bit of `stale` was ever set (nothing to look at if not).
+    stale_any: std::sync::atomic::AtomicBool,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -1020,6 +1031,41 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         true
     });
     out
+}
+
+/// The full form (`crate::rhi_port`): of the card's dirty lists, the ranges
+/// to pull (`pull`), per copy; the rest stay in `dirty`. Without `pull`,
+/// stale ranges are put into the CPU sides now and stay.
+pub(crate) fn card_pulls(dirty: &mut [(Arc<Shadow>, Vec<(usize, usize)>)], pull: bool) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let mut out = Vec::new();
+    for (shadow, ranges) in dirty.iter_mut() {
+        let pulled = shadow.split_pulls(ranges, pull);
+        if !pulled.is_empty() {
+            out.push((shadow.clone(), pulled));
+        }
+    }
+    out
+}
+
+/// Title memory `[from, to)` is pulled no more (written by us or shaders, or
+/// about to be freed): every copy in the card's memory takes its stale
+/// blocks there whole into its CPU side.
+pub(crate) fn pulled_leaving(from: usize, to: usize) {
+    let copies: Vec<Arc<Shadow>> = {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| {
+                s.card.as_ref().is_some_and(|c| c.stale_any.load(Ordering::Acquire))
+                    && (s.start as usize) < to
+                    && (s.start + s.len) as usize > from
+            })
+            .collect()
+    };
+    for shadow in copies {
+        shadow.unstale(from, to);
+    }
 }
 
 /// [`card_dirty`] of one copy: its changed offsets if it was touched, taken.
@@ -3344,6 +3390,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.image.is_some() {
+            // Never counted with the copies (`Shadow::imaged`).
+            crate::image::view_gone();
+            return;
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3866,7 +3917,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.place.as_ref().map_or(0, |place| place.1) + self.image.unwrap_or(0)
     }
 
     /// A window of title memory outside buffers (let go once idle and held
@@ -3890,6 +3941,29 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
+    }
+
+    /// Title memory `[start, start + len)` as a view of the card image
+    /// (`crate::image`). Shaped as a copy, as [`Shadow::placed`].
+    fn imaged(view: crate::image::View, start: u64, len: u64, window: bool) -> Shadow {
+        let mut shadow = Shadow::new(view.buffer, start as *mut u8, view.gpu, start, len);
+        // Not a copy: not counted with them, and nothing asks what the
+        // title wrote there on its account.
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.image = Some(view.offset);
+        // Its bytes end where the copy's would have: the views made of it
+        // are checked against that (`descriptor::host::buffer_view_ok`), not
+        // against the image's 64 GiB.
+        let _ = shadow.width.set(view.offset + len);
+        shadow
+    }
+
+    /// Whether the copy is a view of the card image (`crate::image`).
+    pub(crate) fn imaged_view(&self) -> bool {
+        self.image.is_some()
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -3941,6 +4015,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            image: None,
         }
     }
 
@@ -3961,12 +4036,39 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        crate::rhi_port::layer_writes(address as usize, len as usize);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            return;
+        }
+        // A view of the card image: declared for the submission (the line of
+        // flights, and the image's compare and landing), nothing of its own.
+        if self.image.is_some() {
+            self.written.store(true, Ordering::Relaxed);
+            // What stays on the card for copies there (`VICTORY_NO_BACK_LEN`,
+            // the upscaler's own buffers with `VICTORY_FSR_OWN_ON_CARD`)
+            // stays in the image: not compared, not landed.
+            // The image's reference there keeps the title's bytes: a CPU
+            // write to such a page later sends its changed dwords alone, no
+            // gap over the card's (`crate::image::kept_on_card`).
+            if no_back_len(self.len) || (self.len >= wc_no_back_min() && crate::external::upscaler_own(self.start, self.len)) {
+                crate::image::kept_on_card(address as usize, len.min(self.left(address)) as usize);
+                return;
+            }
+            // And write-combined title memory (`VICTORY_WC_NO_BACK`), as for
+            // copies on the card below (313 without it: 2.3-2.8 GB a frame
+            // declared, 440-550 MB landed, 1.2 fps).
+            if wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+                WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+                crate::image::kept_on_card(address as usize, len.min(self.left(address)) as usize);
+                return;
+            }
+            let len = len.min(self.left(address));
+            list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -4001,6 +4103,23 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// [`Shadow::gpu_writes`] for a shader's unordered access, less what
+    /// lies in title memory the GPU never writes (`VICTORY_RHI_PORT=1`).
+    /// (The title's own copies on the card keep theirs: a copy writes
+    /// wherever the title tells it to.)
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let len = len.min(self.left(address));
+        // (What is left after the cut is never pulled: `gpu_writes` tells
+        // `crate::rhi_port`. Told before the cut, 306 lost the whole heap.)
+        if let Some(parts) = crate::rhi_port::clip(address as usize, len as usize) {
+            for (address, len) in parts {
+                self.gpu_writes(list, address as u64, len as u64);
+            }
+            return;
+        }
+        self.gpu_writes(list, address, len);
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
@@ -4031,7 +4150,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.image.is_some() {
             return;
         }
         let range = (address, address + len);
@@ -4154,7 +4273,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.image.is_some() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4430,7 +4549,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.image.is_some() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -4828,6 +4947,12 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // A view of the card image: the submission sends what changed.
+        if self.image.is_some() {
+            let (from, to) = self.inside(address, len);
+            crate::image::refreshed(self.start as usize + from, to - from);
+            return 0;
+        }
         // `VICTORY_READ_TRAP_LEN` (a diagnostic, `crate::readtrap`): guarded
         // again once the refresh, whose look at what was landed reads the
         // pages, is done.
@@ -4870,6 +4995,12 @@ impl Shadow {
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
+            return true;
+        }
+        // A view of the card image: noted for the submission's one look.
+        if self.image.is_some() {
+            let (from, to) = self.inside(address, len);
+            crate::image::refreshed(self.start as usize + from, to - from);
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5005,6 +5136,9 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // (Not with `VICTORY_RHI_PORT=2` alone: run 305 had it on that way,
+        // and played at 7.6 fps against 19 without; the check itself costs
+        // that, as a run of 1129 under it played at 7.8.)
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
         }
@@ -5017,7 +5151,8 @@ impl Shadow {
         let mut at = from;
         while at < to {
             let n = SAMPLE.min(to - at);
-            if crate::host::read_into(at as *const u8, &mut title[..n]) {
+            // (Pulled blocks go up from title memory, not the CPU side.)
+            if !self.stale_at(at - start) && crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
                 let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
@@ -5196,6 +5331,9 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // (The full form, `crate::rhi_port`: pages the title's CPU wrote go
+        // up by pulls, not through the CPU side.)
+        let runs = self.pulled_or_taken(runs);
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
@@ -5221,6 +5359,151 @@ impl Shadow {
             this.take(from, to, known);
         });
         bytes
+    }
+
+    /// The full form (`crate::rhi_port`'s pulls): of `runs` (title addresses,
+    /// written since they were taken), the blocks that may be pulled are
+    /// noted stale and go into the card's dirty list without a copy into the
+    /// CPU side; those stale but not pullable now (the switch's off phase)
+    /// are copied whole, as the CPU side may be older there; the rest is
+    /// left to [`Shadow::take`].
+    fn pulled_or_taken(&self, runs: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> {
+        let Some(card) = self.card.as_ref() else {
+            return runs;
+        };
+        let pulls = crate::rhi_port::pulls_on() && self.place.is_none() && !self.changes_only.load(Ordering::Relaxed);
+        if !pulls && !card.stale_any.load(Ordering::Acquire) {
+            return runs;
+        }
+        let (start, base) = (self.start as usize, self.start as usize / PAGE);
+        let (mut kept, mut pulled, mut whole): (Vec<(usize, usize, bool)>, Vec<(usize, usize)>, Vec<(usize, usize)>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+            for (from, to, known) in runs {
+                let mut at = from;
+                while at < to {
+                    let block = at / PAGE;
+                    let next = ((block + 1) * PAGE).min(to);
+                    let bit = block - base;
+                    if pulls && crate::rhi_port::pullable(at) {
+                        if stale.len() <= bit / 64 {
+                            stale.resize(bit / 64 + 1, 0);
+                        }
+                        stale[bit / 64] |= 1 << (bit % 64);
+                        card.stale_any.store(true, Ordering::Release);
+                        pulled.push((at - start, next - start));
+                    } else if stale.get(bit / 64).is_some_and(|w| w >> (bit % 64) & 1 != 0) {
+                        whole.push((at, next));
+                    } else {
+                        match kept.last_mut() {
+                            Some(last) if last.1 == at && last.2 == known => last.1 = next,
+                            _ => kept.push((at, next, known)),
+                        }
+                    }
+                    at = next;
+                }
+            }
+        }
+        for (from, to) in whole {
+            self.copy(from, to);
+        }
+        if !pulled.is_empty() {
+            use crate::rhi_port::PULLS;
+            PULLS[0].fetch_add(pulled.iter().map(|r| (r.1 - r.0) as u64).sum(), Ordering::Relaxed);
+            PULLS[1].fetch_add(pulled.len() as u64, Ordering::Relaxed);
+            self.card_changed_runs(pulled.into_iter());
+        }
+        kept
+    }
+
+    /// Whether the block holding offset `at` went up by a pull.
+    fn stale_at(&self, at: usize) -> bool {
+        let Some(card) = self.card.as_ref().filter(|c| c.stale_any.load(Ordering::Acquire)) else {
+            return false;
+        };
+        let bit = (self.start as usize + at) / PAGE - self.start as usize / PAGE;
+        card.stale.lock().unwrap_or_else(|e| e.into_inner()).get(bit / 64).is_some_and(|w| w >> (bit % 64) & 1 != 0)
+    }
+
+    /// The stale blocks (as [`Shadow::pulled_or_taken`] notes them) that meet
+    /// title memory `[from, to)` are taken whole into the CPU side and go up
+    /// from there, and are not stale any more: they are pulled no more, or
+    /// their memory is about to go.
+    fn unstale(&self, from: usize, to: usize) {
+        let Some(card) = self.card.as_ref().filter(|c| c.stale_any.load(Ordering::Acquire)) else {
+            return;
+        };
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        let base = start / PAGE;
+        let mut again = Vec::new();
+        {
+            let mut stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+            for block in from / PAGE..to.div_ceil(PAGE) {
+                let bit = block - base;
+                if let Some(word) = stale.get_mut(bit / 64)
+                    && *word >> (bit % 64) & 1 != 0
+                {
+                    *word &= !(1 << (bit % 64));
+                    again.push(((block * PAGE).max(start), ((block + 1) * PAGE).min(end)));
+                }
+            }
+        }
+        crate::rhi_port::PULLS[3].fetch_add(again.len() as u64, Ordering::Relaxed);
+        for (a, b) in again {
+            self.copy(a, b);
+        }
+    }
+
+    /// Of a dirty list's `ranges` (offsets): those in stale blocks, taken
+    /// out (with `pull`) to be pulled; else their title bytes are put into
+    /// the CPU side now and they stay, to go up from there.
+    fn split_pulls(&self, ranges: &mut Vec<(usize, usize)>, pull: bool) -> Vec<(usize, usize)> {
+        let Some(card) = self.card.as_ref().filter(|c| c.stale_any.load(Ordering::Acquire)) else {
+            return Vec::new();
+        };
+        let (start, base) = (self.start as usize, self.start as usize / PAGE);
+        let stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+        let is_stale = |at: usize| {
+            let bit = (start + at) / PAGE - base;
+            stale.get(bit / 64).is_some_and(|w| w >> (bit % 64) & 1 != 0)
+        };
+        let (mut staged, mut pulled) = (Vec::with_capacity(ranges.len()), Vec::new());
+        for &(a, b) in ranges.iter() {
+            let mut at = a;
+            while at < b {
+                let next = (((start + at) / PAGE + 1) * PAGE - start).min(b);
+                if is_stale(at) {
+                    if pull {
+                        pulled.push((at, next));
+                    } else {
+                        // SAFETY: inside the copy's CPU side; title memory
+                        // of the buffer (pages not there read as zeros).
+                        crate::host::copy_mapped(unsafe { self.data.add(at) }, (start + at) as *const u8, next - at, false);
+                        crate::rhi_port::PULLS[2].fetch_add(1, Ordering::Relaxed);
+                        staged.push((at, next));
+                    }
+                } else {
+                    staged.push((at, next));
+                }
+                at = next;
+            }
+        }
+        drop(stale);
+        *ranges = joined(staged);
+        joined(pulled)
+    }
+
+    /// Puts title memory at offsets `[a, b)` into the CPU side now (a pull
+    /// that could not be sent: it goes up from there).
+    pub(crate) fn stage_now(&self, a: usize, b: usize) {
+        // SAFETY: inside the copy's CPU side; title memory of the buffer.
+        crate::host::copy_mapped(unsafe { self.data.add(a) }, (self.start as usize + a) as *const u8, b - a, false);
+        crate::rhi_port::PULLS[2].fetch_add(1, Ordering::Relaxed);
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -5374,6 +5657,13 @@ impl Shadow {
 
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
+    /// Its title start, length and whether it is a window outside buffers
+    /// (the card image's landing census, diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn census_key(&self) -> (usize, usize, bool) {
+        (self.start as usize, self.len as usize, self.window)
+    }
+
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
     }
@@ -5431,6 +5721,12 @@ impl Shadow {
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
+            return;
+        }
+        // A view: the image's reference takes them (the card copies them).
+        if self.image.is_some() {
+            let bytes = &bytes[self.start as usize + from - address..][..to - from];
+            crate::image::placed_copy(self.start as usize + from, bytes);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -5714,6 +6010,8 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 slot: card_slot(),
+                stale: Mutex::new(Vec::new()),
+                stale_any: std::sync::atomic::AtomicBool::new(false),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -5871,6 +6169,8 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 slot: card_slot(),
+                stale: Mutex::new(Vec::new()),
+                stale_any: std::sync::atomic::AtomicBool::new(false),
             size: len as u64,
         });
         Some(shadow)
@@ -6279,6 +6579,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // The card image (`VICTORY_CARD_IMAGE=1`): a view of it, big or not.
+        if crate::image::kind_on(false)
+            && let Some(view) = crate::image::view(key.0, size)
+        {
+            entry.shadow = Some(Arc::new(Shadow::imaged(view, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -6302,6 +6609,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                 slot: card_slot(),
+                stale: Mutex::new(Vec::new()),
+                stale_any: std::sync::atomic::AtomicBool::new(false),
                     size,
                 };
                 (on_card, Some(card))
@@ -6540,6 +6849,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         slot: card_slot(),
+                stale: Mutex::new(Vec::new()),
+                stale_any: std::sync::atomic::AtomicBool::new(false),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -6618,6 +6929,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // The card image (`VICTORY_CARD_IMAGE=1`): a view of it.
+    if crate::image::kind_on(true)
+        && let Some(view) = crate::image::view(start, len)
+    {
+        let shadow = Arc::new(Shadow::imaged(view, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6645,6 +6965,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 slot: card_slot(),
+                stale: Mutex::new(Vec::new()),
+                stale_any: std::sync::atomic::AtomicBool::new(false),
                 size: len,
             };
             (on_card, Some(card))
