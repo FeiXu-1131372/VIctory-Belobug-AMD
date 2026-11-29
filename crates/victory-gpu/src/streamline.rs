@@ -739,9 +739,12 @@ pub fn upscaling() -> bool {
 /// room lit by its indirect light, and copied back 1.1 MB a frame of what
 /// shaders wrote against 21.4 MB: whether the title reads something of
 /// FidelityFX's is what this tells. It costs FidelityFX's own time.
-/// `=1` on, `=0` off; unset: on with DLSS alone, off with frame generation
-/// (the title stopped on a check with its own FidelityFX beside frame
-/// generation, foxhound's issues #272, #308, #331). With it on, what
+/// `=1` on, `=0` off; unset: on whenever DLSS upscales, frame generation
+/// too. (It was off with frame generation for a "check" that stopped the
+/// title: that stop is the title's allocator running out at the Series S
+/// 1080p scene, DLAA's, not FidelityFX beside frame generation; run
+/// fg-fsr-too-90, frame generation at quality with it on, ran bright and
+/// whole, as 179e.) With it on, what
 /// FidelityFX's shaders write into the buffers it made itself stays on the
 /// card (`crate::external::upscaler_own`; run 179d landed one of 21 MB on
 /// the CPU every frame, at 12-13 fps); `=2` lands them as before (179d).
@@ -815,7 +818,7 @@ fn fsr_too_mode() -> (bool, bool) {
             Some("1") => (true, true),
             Some("2") => (true, false),
             Some("0") => (false, false),
-            _ => (PLAN.get().is_some_and(|p| !p.framegen), true),
+            _ => (true, true),
         };
         if upscaling() {
             tracing::info!(

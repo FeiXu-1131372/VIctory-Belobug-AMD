@@ -88,7 +88,7 @@ loaded without these switches, nor on a card that is not NVIDIA's.
 | `VICTORY_DLSS_PRESET` | DLSS's preset: `default`, `e`, `f`, `j`, `k`, `l` or `m` |
 | `VICTORY_DLSS_JITTER`, `VICTORY_DLSS_MV` | `x,y` multipliers for the jitter and the motion vectors, if a picture needs a sign flipped |
 | `VICTORY_DLSS_REACTIVE=0` | The title's reactive mask is not given to DLSS |
-| `VICTORY_DLSS_FSR_TOO` | The title's own FidelityFX upscaling runs too, and DLSS writes the picture over its output, so what FidelityFX makes beside the picture is still there (DLSS runs were darker, with black hair and skin indoors). What its shaders write into the buffers of 1 MiB and more it made itself stays on the card (no CPU code reads them). Unset: on with DLSS alone, off with frame generation; `0` off, `1` on, `2` on with those buffers copied back as before. Costs FidelityFX's own time |
+| `VICTORY_DLSS_FSR_TOO` | The title's own FidelityFX upscaling runs too, and DLSS writes the picture over its output, so what FidelityFX makes beside the picture is still there (DLSS runs were darker, with black hair and skin indoors). What its shaders write into the buffers of 1 MiB and more it made itself stays on the card (no CPU code reads them). Unset: on whenever DLSS upscales, frame generation too (run fg-fsr-too-90: bright, as with DLSS alone); `0` off, `1` on, `2` on with those buffers copied back as before. Costs FidelityFX's own time |
 | `VICTORY_FRAMEGEN_HUDLESS=0` | Series X only: no copy of the frame without the interface is given to frame generation (Series S has the interface as a plane of its own) |
 | `VICTORY_STREAMLINE_LOG=<folder>` | Streamline's own verbose log in that folder |
 | `VICTORY_STREAMLINE_PRESENT=1` | With DLSS alone, our swap chain is Streamline's proxy, so it sees the presents |
@@ -165,8 +165,8 @@ and `performance` selects 1920×1080. All three output 3840×2160. With
 On an NVIDIA RTX card, `scripts\play.ps1 -Exe <path> -Dlss quality` has DLSS do the
 title's upscaling, and `-FrameGen 2` (2 to 6) adds DLSS Frame Generation with it
 (DLSS Quality unless `-Dlss` says otherwise). Both need NVIDIA's Streamline DLLs:
-set `VICTORY_STREAMLINE_DIR` to their folder. `-FrameGen` leaves the title less card
-memory for textures (`VICTORY_TEXTURE_ROOM_PERCENT=80`) for frame generation's own.
+set `VICTORY_STREAMLINE_DIR` to their folder. `-FrameGen` keeps the usual texture
+room: 80 % starved the title's textures into dark rooms (176-177, fg-fsr-too).
 Neither goes with `-Fsr4K`, and `-Safe` turns frame generation off.
 
 AMD's SDK offers FSR 4.1.2 for some cards only. Where it does not, the

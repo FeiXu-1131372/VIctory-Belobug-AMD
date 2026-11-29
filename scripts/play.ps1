@@ -47,8 +47,8 @@ if ($Dlss -or $FrameGen) {
 }
 if ($FrameGen) {
     $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$FrameGen
-    # Frame generation's own textures: the title keeps less of the card's memory for its own.
-    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80'
+    # (No smaller texture room here: 80 % starved the title's textures, from 7 s after the first
+    # upscale, into the dark rooms of 176-177 and fg-fsr-too; the default ran bright in fg-fsr-too-90.)
     if ($Safe) { Write-Host "-Safe leaves out the line of submissions (VICTORY_THIN), which frame generation needs: it stays off." }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
