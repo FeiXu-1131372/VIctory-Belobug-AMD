@@ -757,7 +757,8 @@ pub(crate) fn fsr_own_on_card() -> bool {
     if upscaling() { fsr_too_mode().1 } else { fsr_own_plain() }
 }
 
-/// `VICTORY_FSR_OWN_ON_CARD=1`, on an NVIDIA card only, off by default:
+/// `VICTORY_FSR_OWN_ON_CARD`, on an NVIDIA card only, on unless `0` (308: the
+/// on phases 4-6 ms a frame shorter, 21.3 MB less copied back, shots right):
 /// without DLSS too, what FidelityFX's shaders write into the buffers it
 /// made itself (of `VICTORY_WC_NO_BACK_MIN_KB` and more) stays on the card,
 /// as [`fsr_too`] has it under DLSS (8879f20, 638a1e0). Plain runs land
@@ -776,13 +777,13 @@ pub(crate) fn fsr_own_plain() -> bool {
     fsr_own_plain_set()
 }
 
-/// `VICTORY_FSR_OWN_ON_CARD=1` as set.
+/// `VICTORY_FSR_OWN_ON_CARD` as set: on unless `0`.
 fn fsr_own_plain_set() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_FSR_OWN_ON_CARD").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_FSR_OWN_ON_CARD").is_none_or(|v| v != "0");
         if on {
-            tracing::info!(nvidia = crate::switch::nvidia_card(), "FidelityFX's own buffers keep their shaders' writes on the card without DLSS too (VICTORY_FSR_OWN_ON_CARD=1)");
+            tracing::info!(nvidia = crate::switch::nvidia_card(), "FidelityFX's own buffers keep their shaders' writes on the card without DLSS too (VICTORY_FSR_OWN_ON_CARD, on unless 0)");
         }
         on
     })

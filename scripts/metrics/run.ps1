@@ -59,7 +59,9 @@ if ($building.Count -and -not $Force) {
 # A claim on the next slot (busy.next, written by work that has priority) holds every
 # other run back until its owner has taken the lock and removed it.
 $next = 'F:\Dev\victory-data\busy.next'
-if ((Test-Path $next) -and -not $Force) {
+$claim = if (Test-Path $next) { [string](Get-Content $next -ErrorAction SilentlyContinue | Select-Object -First 1) } else { '' }
+# The claimant's own run goes: its claim names the run's label.
+if ($claim -and -not $Force -and -not ($Label -and $claim.Contains($Label))) {
     Write-Host "the next slot is claimed: $(Get-Content $next -ErrorAction SilentlyContinue | Select-Object -First 1)" -ForegroundColor Yellow
     exit 4
 }

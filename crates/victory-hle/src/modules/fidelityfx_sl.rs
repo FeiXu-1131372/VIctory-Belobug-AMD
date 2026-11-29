@@ -507,16 +507,19 @@ mod tests {
         }
     }
 
-    /// Without Streamline the title's imports bind as before; the names we
-    /// serve are the API's five.
+    /// Unhooked (no Streamline, and no `VICTORY_FSR_OWN_ON_CARD` on an
+    /// NVIDIA card) the title's imports bind as before; hooked, ours bind. The
+    /// names we serve are the API's five.
     #[test]
-    fn without_streamline_the_titles_own_binds() {
+    fn unhooked_the_titles_own_binds() {
         let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.into() };
         let interposed = Interpose { inner: &Fixed };
-        assert_eq!(
-            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxDispatch")),
-            Resolution::Found { address: 0x1234, provenance: Provenance::Title }
-        );
+        let got = interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxDispatch"));
+        if streamline::fidelityfx_hooked() {
+            assert!(matches!(got, Resolution::Found { provenance: Provenance::Hle, .. }));
+        } else {
+            assert_eq!(got, Resolution::Found { address: 0x1234, provenance: Provenance::Title });
+        }
         assert_eq!(interposed.resolve("other.dll", &name("ffxDispatch")), Resolution::Missing);
         assert_eq!(interpose("ffxGetVersion", 1), None);
         assert!(interpose("ffxQuery", 0x5678).is_some());
