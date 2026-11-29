@@ -3978,7 +3978,13 @@ impl Shadow {
         }
         // A copy of a size named in `VICTORY_NO_BACK_LEN`, or of a buffer the
         // title's upscaler made (`crate::external::upscaler_own`): the same.
-        if self.card.is_some() && (no_back_len(self.len) || crate::external::upscaler_own(self.start, self.len)) {
+        // The upscaler's from [`wc_no_back_min`] up only: it also makes
+        // buffers of 4 and 8 bytes (179e), the size of results its own CPU
+        // code could read back, which [`wc_no_back_min`] keeps landing for
+        // that reason; only its 21 MB one is known unread (`[readtrap-1129]`).
+        if self.card.is_some()
+            && (no_back_len(self.len) || (self.len >= wc_no_back_min() && crate::external::upscaler_own(self.start, self.len)))
+        {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::info!(

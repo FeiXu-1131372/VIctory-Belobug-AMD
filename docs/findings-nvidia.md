@@ -2585,6 +2585,9 @@ test AMD.
   title's FidelityFX makes in its own calls (context creation, configure, query, upscaling; resources are made on
   the calling thread) keep their shaders' writes on the card, as `VICTORY_NO_BACK_LEN` did for this one by its size
   (134-136 and 155: shots matched, 2.4-3.1 ms a frame less). `VICTORY_DLSS_FSR_TOO=2` lands them as 179d did.
+  179e noted eight such buffers: 21,045,760, 819,200, two of 131,072, and four of 4 or 8 bytes. Only 1 MiB and over
+  stay on the card since (`VICTORY_WC_NO_BACK_MIN_KB`, as for write-combined copies): results of a few bytes are what
+  the upscaler's own CPU code could read back, and only the 21 MB one is known unread.
 - **Run 179e** (the above, DLSS alone, FSR's own buffers on the card): the bunk room bright, hair and skin right
   (shots at the window, the walk, the room and two faces). Copied back 0.5-1.0 MB a frame (21.5 in 179d). 14.3-20.6
   fps, mean 17.6 over 9 readings just after loading (179d: 12-13). Not a clean figure: another agent's build ran

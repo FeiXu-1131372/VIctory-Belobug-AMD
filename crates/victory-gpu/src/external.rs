@@ -102,7 +102,7 @@ pub(crate) fn buffer_made(start: u64, len: u64) {
         tracing::info!(
             start = format_args!("{start:#x}"),
             len,
-            "a buffer the title's upscaler made in its own calls: what its shaders write there stays on the card (VICTORY_DLSS_FSR_TOO)"
+            "a buffer the title's upscaler made in its own calls: from 1 MiB up, what its shaders write there stays on the card (VICTORY_DLSS_FSR_TOO)"
         );
     }
 }
@@ -116,7 +116,8 @@ pub(crate) fn buffer_gone(start: u64) {
 }
 
 /// Whether the `len` bytes at `start` lie in a buffer the title's upscaler
-/// made, while its writes are to stay on the card
+/// made (`crate::shadow` asks only for copies of 1 MiB and more,
+/// `VICTORY_WC_NO_BACK_MIN_KB`), while its writes are to stay on the card
 /// (`crate::streamline::fsr_own_on_card`). Run 179d (DLSS with the title's
 /// FidelityFX too, `VICTORY_DLSS_FSR_TOO`): one such buffer, 21,045,760
 /// bytes, was landed in title memory every frame (21.5 MB a frame copied
