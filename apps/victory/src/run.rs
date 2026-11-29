@@ -257,20 +257,28 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The writers' census names sites by their place in the image.
+    #[cfg(windows)]
+    if execute {
+        victory_hle::title_image(image.base(), image.info().size_of_image as usize);
+    }
     // The frame allocator's journal (VICTORY_ALLOC_JOURNAL=2, a check): the
     // title's frame allocator tells the layer each piece it hands out.
     #[cfg(windows)]
-    if execute && victory_hle::port_alloc::on() {
+    // With VICTORY_ALLOC_ALIGN alone the entries are patched for the
+    // alignment, and nothing else.
+    if execute && victory_hle::port_alloc::patched() {
         use victory_loader::alloc_sites::{Hooked, LISTS, NODES, SITES, apply, apply_marks, apply_nodes};
         let size = image.info().size_of_image as usize;
         let noted = victory_hle::port_alloc::noted_address();
+        let journal = victory_hle::port_alloc::on();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
         // function called is ours, a static one, as are the cells.
         let (done, nodes, lists) = unsafe {
             (
-                apply(image.base(), size, noted, &SITES),
-                apply_nodes(image.base(), size, noted, &NODES),
-                apply_marks(image.base(), size, victory_hle::port_alloc::cells_address(), &LISTS),
+                apply(image.base(), size, noted, &SITES, victory_hle::port_alloc::align()),
+                if journal { apply_nodes(image.base(), size, noted, &NODES) } else { Vec::new() },
+                if journal { apply_marks(image.base(), size, victory_hle::port_alloc::cells_address(), &LISTS) } else { Vec::new() },
             )
         };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();

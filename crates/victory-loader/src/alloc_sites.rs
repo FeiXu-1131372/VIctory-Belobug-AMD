@@ -47,6 +47,10 @@ pub struct Site {
     pub add: u32,
     pub routine: usize,
     pub first: &'static [u8],
+    /// Whether the routine takes the piece's alignment in `r8d` (one less
+    /// than it is masked off the piece's offset from the allocator's base,
+    /// +0x75df1b8, so a power of two: `dec r8d` ; `andn`).
+    pub aligns: bool,
 }
 
 /// The three entries (game_scarlett_master.exe 1.0.2.1, image offsets), in
@@ -54,12 +58,12 @@ pub struct Site {
 pub const SITES: [Site; 3] = [
     // The main allocator (+0x12780 of its context), any alignment;
     // `mov r10, [rcx+0x90]` first.
-    Site { at: 0x4d9d990, add: 0x12780, routine: 0x4d9d9a0, first: &[0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00] },
+    Site { at: 0x4d9d990, add: 0x12780, routine: 0x4d9d9a0, first: &[0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00], aligns: true },
     // The sibling allocator (+0x12300), the same routine.
-    Site { at: 0x555df00, add: 0x12300, routine: 0x4d9d9a0, first: &[0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00] },
+    Site { at: 0x555df00, add: 0x12300, routine: 0x4d9d9a0, first: &[0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00], aligns: true },
     // The main allocator, 16 bytes (the vertex helper's blocks);
     // `mov r9, [rcx+0x90]` first.
-    Site { at: 0x4e3cbf0, add: 0x12780, routine: 0x4e3cc00, first: &[0x4c, 0x8b, 0x89, 0x90, 0x00, 0x00, 0x00] },
+    Site { at: 0x4e3cbf0, add: 0x12780, routine: 0x4e3cc00, first: &[0x4c, 0x8b, 0x89, 0x90, 0x00, 0x00, 0x00], aligns: false },
 ];
 
 /// A chunk-node store to hook: the window's offset in the image, the stores'
@@ -330,14 +334,23 @@ fn call_noted(out: &mut Vec<u8>, which: u32, noted: usize) {
 
 /// Our code for `site` (entry number `which`) of the image at `base`: the
 /// stub's `add`, a call of the routine, `noted(piece, size, which)` if a
-/// piece was handed out, and back to the stub's caller.
+/// piece was handed out, and back to the stub's caller. With `align` (a
+/// power of two, 0: none) and a routine that takes its alignment in `r8d`
+/// ([`Site::aligns`]), an alignment below `align` is raised to it first.
 ///
 /// The stack: entered with `rsp` 8 past a multiple of 16 (the caller's
 /// return address on top); 0x28 below it for the routine's home space and
 /// the size, so the routine is called as its caller would; then [`save`].
-fn ours(site: &Site, which: u32, base: usize, noted: usize) -> Vec<u8> {
+fn ours(site: &Site, which: u32, base: usize, noted: usize, align: u32) -> Vec<u8> {
     let mut out: Vec<u8> = vec![0x48, 0x81, 0xc1]; // add rcx, add
     out.extend(site.add.to_le_bytes());
+    if align > 1 && site.aligns {
+        out.extend([0x41, 0x81, 0xf8]); // cmp r8d, align
+        out.extend(align.to_le_bytes());
+        out.extend([0x73, 0x06]); // jae past the move
+        out.extend([0x41, 0xb8]); // mov r8d, align
+        out.extend(align.to_le_bytes());
+    }
     out.extend([0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
     out.extend([0x48, 0x89, 0x54, 0x24, 0x20]); // mov [rsp+0x20], rdx: the size
     out.extend([0x48, 0xb8]); // mov rax, the routine
@@ -430,12 +443,13 @@ fn say(what: &str, offset: usize, done: Hooked) {
 /// Hooks `sites` in the image of `size` bytes at `base`; our code calls
 /// `noted` (`extern "system" fn(piece: usize, size: u32, entry: u32, chunk:
 /// usize)`; `chunk` is the node hook's, the entries leave the routine's `r9`).
-/// What became of each, said in the log too.
+/// What became of each, said in the log too. `align`: the least alignment
+/// the routines that take one hand out with (0: theirs; see [`ours`]).
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet; `noted` is such
 /// a function and stays valid for as long as the image runs.
-pub unsafe fn apply(base: usize, size: usize, noted: usize, sites: &[Site]) -> Vec<Hooked> {
+pub unsafe fn apply(base: usize, size: usize, noted: usize, sites: &[Site], align: u32) -> Vec<Hooked> {
     let mut room: Room = None;
     let mut out = Vec::new();
     for (which, site) in sites.iter().enumerate() {
@@ -461,7 +475,7 @@ pub unsafe fn apply(base: usize, size: usize, noted: usize, sites: &[Site]) -> V
             }
             // SAFETY: the stub, in the mapped image (checked above), which
             // nothing runs yet.
-            unsafe { place(&mut room, at, 12, |_| Some(ours(site, which as u32, base, noted))) }
+            unsafe { place(&mut room, at, 12, |_| Some(ours(site, which as u32, base, noted, align))) }
         })();
         say("an entry", site.at, done);
         out.push(done);
@@ -512,6 +526,9 @@ mod tests {
 
     /// What [`seen`] was told: calls, the last piece, size and entry.
     static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Held by the tests whose stubs call [`seen`]: they run on threads of
+    /// their own at once, and each counts the calls it made.
+    static SEEING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     extern "system" fn seen(piece: usize, size: u32, entry: u32) {
         SEEN[0].fetch_add(1, Relaxed);
@@ -559,6 +576,7 @@ mod tests {
     /// chunk.
     #[test]
     fn a_hooked_stub_returns_the_routines_piece_and_tells_it() {
+        let _one = SEEING.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         type F = unsafe extern "system" fn(usize, usize, u32) -> usize;
         for (routine, full) in [(&HANDS_OUT[..], false), (&FULL[..], true)] {
@@ -567,14 +585,14 @@ mod tests {
                 let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
                 assert_ne!(place, 0);
                 std::ptr::copy_nonoverlapping(routine.as_ptr(), (place + 0x110) as *mut u8, routine.len());
-                let site = Site { at: 0x100, add: 0x12780, routine: 0x110, first: routine };
+                let site = Site { at: 0x100, add: 0x12780, routine: 0x110, first: routine, aligns: false };
                 let stub = stub_bytes(&site).unwrap();
                 std::ptr::copy_nonoverlapping(stub.as_ptr(), (place + 0x100) as *mut u8, stub.len());
                 let call = std::mem::transmute::<usize, F>(place + 0x100);
                 let piece = if full { 0 } else { 0x1000 + 0x12780 + 0x40 };
                 assert_eq!(call(0x1000, 0x40, 16), piece, "the stub as the title has it");
                 let before = SEEN[0].load(Relaxed);
-                assert_eq!(apply(place, 0x10000, seen as *const () as usize, std::slice::from_ref(&site)), [Hooked::Done]);
+                assert_eq!(apply(place, 0x10000, seen as *const () as usize, std::slice::from_ref(&site), 0), [Hooked::Done]);
                 assert_eq!(*((place + 0x100) as *const u8), 0xe9);
                 assert_eq!(call(0x1000, 0x40, 16), piece, "hooked");
                 if full {
@@ -585,6 +603,32 @@ mod tests {
                     assert_eq!(SEEN[2].load(Relaxed), 0x40);
                     assert_eq!(SEEN[3].load(Relaxed), 0);
                 }
+            }
+        }
+    }
+
+    /// A stand-in that hands out its alignment as the piece (`mov eax, r8d`
+    /// ; `ret`), hooked with an alignment of 16: an alignment under 16 comes
+    /// to the routine as 16, one above it as it was; and with none asked of
+    /// the hook, or for a routine that takes none, as the caller gave it.
+    #[test]
+    fn a_hooked_stub_raises_the_alignment() {
+        let _one = SEEING.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        type F = unsafe extern "system" fn(usize, usize, u32) -> usize;
+        static GIVES_ALIGN: [u8; 4] = [0x44, 0x89, 0xc0, 0xc3];
+        for (align, aligns, asked, given) in [(16, true, 4, 16), (16, true, 8, 16), (16, true, 64, 64), (0, true, 4, 4), (16, false, 4, 4)] {
+            // SAFETY: fresh memory for code, changed before it runs again.
+            unsafe {
+                let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(place, 0);
+                std::ptr::copy_nonoverlapping(GIVES_ALIGN.as_ptr(), (place + 0x110) as *mut u8, GIVES_ALIGN.len());
+                let site = Site { at: 0x100, add: 0x12780, routine: 0x110, first: &GIVES_ALIGN, aligns };
+                let stub = stub_bytes(&site).unwrap();
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), (place + 0x100) as *mut u8, stub.len());
+                assert_eq!(apply(place, 0x10000, seen as *const () as usize, std::slice::from_ref(&site), align), [Hooked::Done]);
+                let call = std::mem::transmute::<usize, F>(place + 0x100);
+                assert_eq!(call(0x1000, 0x40, asked), given, "align {align}, asked {asked}");
             }
         }
     }
@@ -737,22 +781,22 @@ mod tests {
             let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(place, 0);
             std::ptr::copy_nonoverlapping(HANDS_OUT.as_ptr(), (place + 0x110) as *mut u8, HANDS_OUT.len());
-            let site = Site { at: 0x100, add: 0x12300, routine: 0x110, first: &HANDS_OUT };
+            let site = Site { at: 0x100, add: 0x12300, routine: 0x110, first: &HANDS_OUT, aligns: false };
             // Another offset added: left alone.
             let mut stub = stub_bytes(&site).unwrap();
             stub[5] ^= 1;
             std::ptr::copy_nonoverlapping(stub.as_ptr(), (place + 0x100) as *mut u8, stub.len());
-            assert_eq!(apply(place, 0x10000, 0, std::slice::from_ref(&site)), [Hooked::Differs]);
+            assert_eq!(apply(place, 0x10000, 0, std::slice::from_ref(&site), 0), [Hooked::Differs]);
             assert_eq!(std::slice::from_raw_parts((place + 0x100) as *const u8, 16), &stub[..]);
             // The stub as expected, its routine another: left alone.
             let stub = stub_bytes(&site).unwrap();
             std::ptr::copy_nonoverlapping(stub.as_ptr(), (place + 0x100) as *mut u8, stub.len());
             let other = Site { first: &FULL, ..site };
-            assert_eq!(apply(place, 0x10000, 0, std::slice::from_ref(&other)), [Hooked::Differs]);
+            assert_eq!(apply(place, 0x10000, 0, std::slice::from_ref(&other), 0), [Hooked::Differs]);
             assert_eq!(std::slice::from_raw_parts((place + 0x100) as *const u8, 16), &stub[..]);
             // Past the image's end.
-            let outside = Site { at: 0xfff8, add: 0x12300, routine: 0x110, first: &HANDS_OUT };
-            assert!(matches!(apply(place, 0x10000, 0, std::slice::from_ref(&outside))[..], [Hooked::Failed(_)]));
+            let outside = Site { at: 0xfff8, add: 0x12300, routine: 0x110, first: &HANDS_OUT, aligns: false };
+            assert!(matches!(apply(place, 0x10000, 0, std::slice::from_ref(&outside), 0)[..], [Hooked::Failed(_)]));
             // A node window whose stores go through another register: left alone.
             let mut bytes = NODES[0].bytes.to_vec();
             bytes[10] = 0x07; // mov qword [r15], 0

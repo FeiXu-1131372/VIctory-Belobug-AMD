@@ -2464,6 +2464,133 @@ with no copy from about 300 to about 100 a frame at 12.02 fps (builder alone 13.
 (`VICTORY_BVH_SIZES_TRAP=1`, the size pages trapped) took them to 2.6-10.6 at 13.52, with 200 faults of about
 24 ms. The sun blocks stay with all three: the late sizes are not their cause. Both off.
 
+## The heap's memory machinery, rewritten (`[rhiport-1129]`, opus-memory's, runs 301-306): off
+
+`VICTORY_RHI_PORT` (option 3 of the memory direction), off by default, NVIDIA only. Brief, plan and log are in
+`F:\Dev\victory-data\briefs\memory-direction\` (`PROGRESS.md`). Run 306 was the direction's last run; it stops
+here under the 10 ms rule. Every figure is from this PC (RTX 5070 Ti), on the worktree `memory-direction`, on
+top of e10c0cb, with the base switches and `cache-memory-direction`.
+
+**Where the frame went, the starting point.** The 185 MB heap is section views of physical pages, and the
+kernel's write watch refuses those, so guards were the only way to find the title's writes. The timeline
+(timeline-163, all threads, per frame) puts the guard machinery at about 42 ms: faults 23.8, guard asks 6.8,
+`VirtualProtect` 4.9, guard-lock waits 6.6. The heap splits into five regions by the title's own protections
+(0x1004, 0x1404, 0x8404, 0x2404, 0x2004): the 174 MB buffer is region 3 (27 MB, the ring, no GPU bit),
+region 4 (47 MB, 0x2404) and region 5 (100 MB, 0x2004).
+
+**What was built, all off by default:**
+- `VICTORY_RHI_PORT=1|2`: xmem tells victory-gpu every allocation with the protection asked for.
+  - `=1` cuts the shaders' declared writes out of memory without the GPU-write bit 0x2000.
+  - `=2` only counts.
+- **The heap born write-watched (R1):** the split parts with GPU bits get private `MEM_WRITE_WATCH` memory in
+  place of views, with the pages' bytes (`victory-hle` `modules/xmem/watched.rs`). The kernel then finds the
+  title's writes with no guards.
+  - An alias or a 5th remap gives a part back to a view.
+  - DirectStorage writes are mirrored into the part.
+- `VICTORY_RHI_GUARDS`: the guards over the parts anyway, so one run compares the two finders.
+- `VICTORY_RHI_CENSUS=<s>`: 1,200 frames of guard faults by region and site.
+- `VICTORY_ALLOC_ALIGN=16`: the ring's pieces on 16 bytes.
+- **The full form,** `VICTORY_RHI_PULL`: blocks only the title's CPU writes go to the card's copies by
+  copy-queue pulls from the part opened in place, not through the CPU sides.
+  - Blocks we or the shaders write are never pulled.
+  - A part is let go before it is freed.
+
+**What is proven safe:**
+- 301 (`=2`): no missed write in any protection without the GPU bit, and 0 bytes of title copies into such
+  memory. No 64 KiB block anywhere is written by the GPU alone.
+- 305: no write-watch miss in the heap (the sampled refresh check's 3 stale warnings were 4 MB windows outside
+  it); no part given back.
+- 306: the picture was right into the corridor with the guard, in every phase (opus-worker's reading of the
+  shots, reported).
+- Tests on this PC:
+  - a split part is watched and keeps its pages' bytes; an unmap keeps them; an alias hands the part back to a
+    view with its bytes;
+  - a range across write-watched parts is the kernel's (`watch.rs`; it failed before the fix of 304);
+  - in place on WARP, write-watched memory opens as a heap, the card reads bytes written afterwards, and the
+    watch still sees writes.
+
+**Faults found, and what they were:**
+- **304 (about 1,000 ms a frame, 4 GB of copies a frame).** `GetWriteWatch` refuses a range across
+  reservations (error 87), and the 174 MB buffer spans three parts; the guards took only `MEM_MAPPED` memory.
+  So every refresh copied the buffer whole. Fixed: one ask per part (`rhi_port::private_parts`), and the guards
+  take the parts.
+- **305 (136 ms a frame).** I had tied the sampled refresh check (`VICTORY_REFRESH_CHECK`) to `=2`; it halves
+  the frame rate. Untied.
+- **While the card holds a part open as a heap, `VirtualProtect` inside it fails** (WARP probe: "read-only
+  inside the part false"). So pulls and guards can't share memory: pulls stay off while `VICTORY_RHI_GUARDS` is
+  on, and a guards phase first lets the parts go (`rhi_port::guards_close`).
+- **306: no pull ever ran.** The log shows "0 runs pulled … parts opened 0" in every phase. Two causes, both in
+  the log:
+  1. `OpenExistingHeapFromAddress` on a part (start 0x1d960000, 28 MB) gave E_INVALIDARG (0x80070057) on the
+     card. On WARP, memory reserved straight with `MEM_WRITE_WATCH` opens fine. These parts replace a
+     placeholder, and whether that or the driver makes the difference is not known.
+  2. `shader_writes` marks blocks never-pull before the cut, not after. The 9.8 GB a frame of declared writes
+     put 2,784 blocks of 64 KiB (174 MB, nearly the whole heap) out of reach in the first frames.
+
+  So 306's PULL phases measured the kernel path, and **the full form is unmeasured**.
+
+**What was measured:**
+- 302 (`VICTORY_AB=30`, cutscenes; the path missed the room):
+  - the cut: -0.7 ±1.7 ms;
+  - `VICTORY_ALLOC_TRUST`: -4.4 ±1.8 ms.
+- 306 (`VICTORY_RHI_PORT=1`, `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play, build
+  20261129-1622-mem, log `20261129-164211-306-rhipull.log`). Loaded phases, mean ms (draws a frame):
+
+  | Phases | First | Second |
+  |---|---|---|
+  | guards (today's path) | 62.9 (3,944) | 66.4 (5,286) |
+  | kernel | 55.2 (4,202) | 86.6 (5,196; a hitch, p90 134.6) |
+  | "pull" (in fact the kernel path, see above) | 63.0 (4,298) | 56.5 (4,314) |
+  | guards and pull (pull refuses: guards) | 48.8 (3,494) | 50.8 (3,258) |
+
+  - Per 1,000 draws all four sit at about 13-16 ms, at most about 5 ms apart (opus-worker's fit, reported).
+  - **The write-watched heap does not beat the guards by 10 ms** in this scene.
+  - 303 is no baseline: its play loop never ran (opus-worker).
+- Census (305, guarded phases): 257 guard faults a frame at 365 sites.
+
+**The full form, fixed and measured (307, reopened on the user's order "fix all the bugs that stop the fully
+written version from running end to end"):**
+- **The cause of 306's refusal, measured on the RTX 5070 Ti** (`inplace` test
+  `card_parts_made_each_way_open_as_heaps`, `VICTORY_TEST_ADAPTER=NVIDIA`):
+  - every way of making a part opens as a heap, and the card reads it: plain `VirtualAlloc`; xmem's split
+    placeholder replaced, watched or not; the placeholder released, then `VirtualAlloc` at its address;
+  - but **one read-only or `PAGE_GUARD` page anywhere in the allocation makes `OpenExistingHeapFromAddress`
+    fail with E_INVALIDARG**, and made read-write again it opens. 306 opened the ring just after a GUARDS
+    phase had left guards on it, and the refusal was cached for good.
+- **Fixes:**
+  - `pull_source` lifts the part's guards first (`watch::writing`; the blocks are then not known clean, so
+    nothing is lost);
+  - a refusal is retried each second and counted;
+  - never-pull is marked after the cut;
+  - the let-go no longer depends on the mode.
+- **Out of the game** (`rhi_port` tests `card_pulls_run_end_to_end` and `warp_pulls_run_end_to_end`, on the
+  card and on WARP, 3 passes in a row):
+  - a guarded part is opened;
+  - a copy-queue pull, the fence, the drawing queue's copy into the card's side and back to common, read
+    back;
+  - a CPU write, then a pull again with no call between;
+  - let go, then protectable; reopened and pulled.
+- **307** (build 20261129-1708-mem, log `20261129-171024-307-rhipull2.log`, `VICTORY_RHI_PORT=1`,
+  `VICTORY_AB=15,VICTORY_RHI_GUARDS,VICTORY_RHI_PULL`, 120 s of play):
+  - **The pulls ran:** 15-18 MB a frame in 720-911 runs, 0 opens refused. The ring was opened once per pull
+    stretch (3 opens; 2 let go at GUARDS phases). The 2,352 never-pull blocks are regions 4-5, which the
+    shaders write.
+  - **The picture was right** in the corridor and the cell (my look at the shots).
+  - Loaded phases, mean ms (draws a frame):
+
+    | Phases | First | Second | ms per 1,000 draws |
+    |---|---|---|---|
+    | guards (today's path) | 55.4 (4,426) | 58.0 (5,295) | 12.5, 11.0 |
+    | kernel | 57.8 (5,286) | 57.3 (5,026) | 10.9, 11.4 |
+    | pull | 56.7 (4,365) | 55.9 (4,585) | 13.0, 12.2 |
+
+  - **Flat:** the means are within about 2 ms; per draw, pull is no better.
+  - **What it teaches:** taking 15-18 MB a frame of the ring off the CPU copy path does not move the frame. On
+    this scene, the copies' volume is not the wall.
+
+**Not worth it, as measured:** the declared-write cut; the heap born write-watched in place of guards; the full
+form (copy-engine pulls). All stay in the code, off by default, correct end to end.
+
 ## Thread pools for 16+ cores (THIN 12, UNDER 8, LAND 6): no
 
 Fast sunroom path, 14:18 build, world frames of 500+ draws:
@@ -2582,6 +2709,10 @@ test AMD.
 - `VICTORY_MAP_THREADS=1` in the streaming stretch `[hitch-1129]` (167, in-run against 8): 60.5 % of the stretch's
   frames past 70 ms against 65.0 %, with the same phase means. The default 8 stays, though one thread is faster in a
   bench on this PC.
+
+- The heap born write-watched, `VICTORY_RHI_PORT=1` `[rhiport-1129]` (306, in-run against `VICTORY_RHI_GUARDS`):
+  about 13-16 ms per 1,000 draws either way, under the 10 ms rule. The declared-write cut (302): -0.7 ±1.7 ms.
+  The full form (`VICTORY_RHI_PULL`, 307, pulls running 15-18 MB a frame): flat, within about 2 ms.
 
 ## What is next
 

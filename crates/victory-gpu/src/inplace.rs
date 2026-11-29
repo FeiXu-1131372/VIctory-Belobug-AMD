@@ -1480,6 +1480,152 @@ pub(crate) mod tests {
         assert!(probe.reserved_section_refused, "a reserved section is refused");
     }
 
+    /// The adapter whose name holds `VICTORY_TEST_ADAPTER` (a card of this
+    /// PC, for tests that ask the real driver; none when it is unset).
+    pub(crate) fn card() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // Read here: which card the driver tests take (skipped without it).
+        let want = std::env::var("VICTORY_TEST_ADAPTER").ok()?.to_lowercase();
+        // SAFETY: plain DXGI queries and device creation.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let desc = adapter.GetDesc1().ok()?;
+                let name = String::from_utf16_lossy(&desc.Description).to_lowercase();
+                if name.contains(&want) {
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    return device;
+                }
+            }
+            None
+        }
+    }
+
+    /// How `xmem` makes the heap's write-watched parts (a placeholder split,
+    /// one piece replaced), against other ways, each opened as a heap the
+    /// card reads (`crate::rhi_port`'s pulls; 306's card refused the first).
+    /// Says which work; asserts only that WARP opens the plain allocation.
+    fn parts_open_as_heaps(device: &ID3D12Device, who: &str) -> Vec<(&'static str, bool)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const K64: usize = 64 << 10;
+        const PART: usize = 16 * K64;
+        let mut rig = Rig::new(device).unwrap();
+        let mut said = Vec::new();
+        // SAFETY (the whole test): memory reserved here, freed at the end.
+        unsafe {
+            let try_it = |rig: &mut Rig, how: &'static str, at: usize, said: &mut Vec<(&'static str, bool)>| {
+                fill(at as *mut u8, PART, 9);
+                let whole = open(device, From::Region(at));
+                let part = open(device, From::Part(at, PART));
+                let read = |heap: &windows::core::Result<ID3D12Heap>, rig: &mut Rig| {
+                    let Ok(heap) = heap else { return false };
+                    let Ok(buffer) = place(device, heap, 0, PART as u64) else { return false };
+                    rig.fetch(&buffer, 0, PART).is_ok_and(|got| same(at as *const u8, &got))
+                };
+                let (w, p) = (read(&whole, rig), read(&part, rig));
+                eprintln!("{who}: {how}: whole allocation {} (card reads it {w}); a part {} (card reads it {p})", hr(&whole), hr(&part));
+                said.push((how, w));
+            };
+            let process = GetCurrentProcess();
+            // 1. Plain: reserved and committed, write-watched.
+            let plain = mem::VirtualAlloc(std::ptr::null(), PART, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE);
+            try_it(&mut rig, "plain VirtualAlloc, write-watched", plain as usize, &mut said);
+            mem::VirtualFree(plain, 0, mem::MEM_RELEASE);
+            // 1b. As a guard leaves it: one page read-only (and, apart, one
+            //     with PAGE_GUARD).
+            for (how, protect) in [
+                ("plain, write-watched, one page read-only (a guard)", mem::PAGE_READONLY),
+                ("plain, write-watched, one page PAGE_GUARD", mem::PAGE_READWRITE | mem::PAGE_GUARD),
+            ] {
+                let plain = mem::VirtualAlloc(std::ptr::null(), PART, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE);
+                fill(plain.cast(), PART, 3);
+                let mut old = 0;
+                mem::VirtualProtect(plain.cast::<u8>().add(5 * 4096).cast(), 4096, protect, &mut old);
+                let whole = open(device, From::Region(plain as usize));
+                eprintln!("{who}: {how}: whole allocation {}", hr(&whole));
+                said.push((how, whole.is_ok()));
+                drop(whole);
+                mem::VirtualProtect(plain.cast::<u8>().add(5 * 4096).cast(), 4096, mem::PAGE_READWRITE, &mut old);
+                let again = open(device, From::Region(plain as usize));
+                eprintln!("{who}: {how}, then the page made read-write again: whole allocation {}", hr(&again));
+                drop(again);
+                mem::VirtualFree(plain, 0, mem::MEM_RELEASE);
+            }
+            // A placeholder of three parts, split.
+            let room = VirtualAlloc2(process, std::ptr::null(), 3 * PART, mem::MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize;
+            assert_ne!(room, 0);
+            mem::VirtualFree(room as *mut c_void, PART, mem::MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            mem::VirtualFree((room + PART) as *mut c_void, PART, mem::MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            // 2. As xmem does: the middle piece replaced, write-watched.
+            let mid = room + PART;
+            let got = VirtualAlloc2(
+                process,
+                mid as *const c_void,
+                PART,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if got == mid {
+                try_it(&mut rig, "a split placeholder's piece replaced, write-watched (xmem's)", mid, &mut said);
+                mem::VirtualFree(mid as *mut c_void, PART, mem::MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            } else {
+                eprintln!("{who}: the placeholder's piece could not be replaced");
+            }
+            // 3. The same without the write watch.
+            let got = VirtualAlloc2(
+                process,
+                mid as *const c_void,
+                PART,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if got == mid {
+                try_it(&mut rig, "a split placeholder's piece replaced, not watched", mid, &mut said);
+                mem::VirtualFree(mid as *mut c_void, PART, mem::MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            }
+            // 4. The piece's placeholder released, then plain memory made at
+            //    its address.
+            mem::VirtualFree(mid as *mut c_void, 0, mem::MEM_RELEASE);
+            let got = mem::VirtualAlloc(mid as *const c_void, PART, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE) as usize;
+            if got == mid {
+                try_it(&mut rig, "the piece's placeholder released, VirtualAlloc at its address, write-watched", mid, &mut said);
+                mem::VirtualFree(mid as *mut c_void, 0, mem::MEM_RELEASE);
+            } else {
+                eprintln!("{who}: VirtualAlloc at the released piece's address: refused");
+            }
+            mem::VirtualFree(room as *mut c_void, 0, mem::MEM_RELEASE);
+            mem::VirtualFree((room + 2 * PART) as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+        said
+    }
+
+    #[test]
+    fn warp_parts_made_each_way_open_as_heaps() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let said = parts_open_as_heaps(&device, "WARP");
+        assert!(said[0].1, "WARP opens plain write-watched memory: {said:?}");
+    }
+
+    /// The same on a card of this PC (`VICTORY_TEST_ADAPTER=NVIDIA`).
+    #[test]
+    fn card_parts_made_each_way_open_as_heaps() {
+        let Some(device) = card() else { return };
+        let said = parts_open_as_heaps(&device, "card");
+        eprintln!("card: {said:?}");
+    }
+
     /// Stage 1's own call on the software adapter: a title buffer that
     /// begins and ends off the 64 KiB lines is placed over its pages, the
     /// GPU reads the buffer's bytes at the offset the views use, and its

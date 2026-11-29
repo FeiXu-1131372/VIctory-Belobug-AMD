@@ -1587,6 +1587,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        // Done by us (or the card) when the submission is prepared: never
+        // pulled (`crate::rhi_port`).
+        crate::rhi_port::layer_writes(dst as usize, len);
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
             return;

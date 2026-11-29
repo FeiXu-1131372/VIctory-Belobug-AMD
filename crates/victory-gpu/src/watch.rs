@@ -896,8 +896,22 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
-/// memory of one reservation. The caller holds the range ([`Asking`]).
+/// memory of one reservation, nor of the title's heap's write-watched parts
+/// (`crate::rhi_port`, asked one part at a time). The caller holds the range
+/// ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if let Some(parts) = crate::rhi_port::private_parts(first * PAGE, last * PAGE) {
+        let mut pages = Vec::new();
+        for (from, to) in parts {
+            pages.extend(kernel_written_one(from / PAGE, to.div_ceil(PAGE))?);
+        }
+        return Some(pages);
+    }
+    kernel_written_one(first, last)
+}
+
+/// [`kernel_written`] of one reservation.
+fn kernel_written_one(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -982,7 +996,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !crate::rhi_port::guard_instead(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -1064,7 +1078,9 @@ fn refused_as_view(start: usize, end: usize) -> bool {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let refused = PROTECTED.any(first, last) || VIEWS.any(first, last);
+    // (Not the heap's write-watched parts, which the kernel answers for:
+    // guarded in `VICTORY_RHI_GUARDS`'s phases only, `crate::rhi_port`.)
+    let refused = (PROTECTED.any(first, last) || VIEWS.any(first, last)) && !crate::rhi_port::private_meets(start, end);
     if refused {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -1674,14 +1690,20 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut step = crate::timeline::span("written pages asked: views looked at");
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
-    let protected = guarded && light() && PROTECTED.any(first, last);
-    let viewed = guarded && !protected && known_views(first, last);
+    // (The heap's write-watched parts, `crate::rhi_port`: the kernel's,
+    // though `VICTORY_RHI_GUARDS`'s phases left blocks read-only and known
+    // as views; a write to one faults open as any guard's.)
+    let private = crate::rhi_port::private_meets(start, end);
+    let protected = guarded && light() && !private && PROTECTED.any(first, last);
+    let viewed = guarded && !protected && !private && known_views(first, last);
     if viewed {
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
     step.next("written pages asked: the kernel asked");
-    let kernel = if refused { None } else { kernel_written(first, last) };
+    // (`VICTORY_RHI_GUARDS`: the heap's write-watched memory guarded all the
+    // same, to compare the two finders in one run, `crate::rhi_port`.)
+    let kernel = if refused || crate::rhi_port::guard_instead(start, end) { None } else { kernel_written(first, last) };
     step.end();
     let pages = match kernel {
         Some(pages) => pages,
@@ -3469,6 +3491,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     written
 }
 
+/// [`guard`], for tests elsewhere (`crate::rhi_port`'s pulls).
+#[cfg(test)]
+pub(crate) fn guard_for_test(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard(start, end)
+}
+
 /// [`guard`], all but the journal's check.
 fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // A range whose first block the guards hold already (read-only by our
@@ -3746,7 +3774,10 @@ fn is_view(start: usize, end: usize) -> bool {
         if n == 0 {
             return false;
         }
-        if info.Type == MEM_MAPPED {
+        // (Or the heap's write-watched memory, `crate::rhi_port`: guarded as
+        // a view in `VICTORY_RHI_GUARDS`'s phases, or when the kernel
+        // refuses.)
+        if info.Type == MEM_MAPPED || crate::rhi_port::private_at(at) {
             return true;
         }
         // Committed memory that is no view (the title's heaps, ours), or
@@ -4685,6 +4716,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    crate::rhi_port::freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4818,6 +4850,15 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Title memory being given back from write-watched memory to a view
+        // of its pages (`crate::rhi_port`, `VICTORY_RHI_PORT`): made again
+        // once it is the view.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::rhi_port::wait_given_back(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A view in the runtime's books alone (`VICTORY_SOFT_VIEWS`,
         // [`SoftViews`]): mapped now, and the access is made again, any
         // access, the title's or ours (our safe copies too: a read or write
@@ -4884,6 +4925,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, read.
             let rsp = unsafe { (*context).Rsp } as usize;
             crate::port_alloc::faulted(at, r.ExceptionAddress as usize, rsp);
+            crate::rhi_port::census_fault(at, r.ExceptionAddress as usize, rsp);
             // SAFETY: the context the system passes, to go on from.
             if crate::titlewrite::store(unsafe { &mut *context }, at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -5472,6 +5514,57 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The title's heap's write-watched parts (`crate::rhi_port`): a range
+    /// across two of them is the kernel's, asked a part at a time, and the
+    /// guards take them when asked to. Run 304's 174 MB buffer spans three;
+    /// the kernel refused the range, the guards refused memory that is no
+    /// view, and every refresh of it copied it whole (4 GB a frame).
+    #[test]
+    fn a_range_across_write_watched_parts_is_the_kernels() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let p = placeholder(2);
+        for part in 0..2 {
+            let at = p + part * BLOCK;
+            // SAFETY: one block of our split placeholder.
+            let got = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    at as *const _,
+                    BLOCK,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } as usize;
+            assert_eq!(got, at);
+            crate::rhi_port::title_memory_private(at, BLOCK, crate::rhi_port::Private::Made);
+        }
+        assert_eq!(crate::rhi_port::private_parts(p, p + 2 * BLOCK), Some(vec![(p, p + BLOCK), (p + BLOCK, p + 2 * BLOCK)]));
+        assert!(is_view(p, p + 2 * BLOCK));
+        // The kernel answers, not the guards.
+        assert!(kernel_written(p / PAGE, p / PAGE + 2).is_some());
+        let (before, _) = writes(p, p + 2 * BLOCK, true).expect("the kernel's");
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((p + 8) as *mut u8).write_volatile(1);
+            ((p + BLOCK + 100) as *mut u8).write_volatile(1);
+        }
+        let (_, written) = writes(p, p + 2 * BLOCK, true).expect("the kernel's");
+        let after = |page: usize| written.iter().any(|&(at, asking)| at == page && asking > before);
+        assert!(after(p / PAGE) && after(p / PAGE + 1), "{written:?} after {before}");
+        for part in 0..2 {
+            crate::rhi_port::title_memory_private(p + part * BLOCK, BLOCK, crate::rhi_port::Private::Unmapped);
+            // SAFETY: our allocation.
+            unsafe { VirtualFree((p + part * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
+        assert_eq!(crate::rhi_port::private_parts(p, p + 2 * BLOCK), None);
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another

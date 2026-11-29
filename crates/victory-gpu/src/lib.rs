@@ -105,6 +105,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod rhi_port;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
@@ -146,6 +148,8 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+#[cfg(windows)]
+pub use rhi_port::{Private, census_mapped, private_heap, title_image, title_memory_giving_back, title_memory_private, title_memory_private_leaving, title_memory_region};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 /// A setting as set, or else its NVIDIA default (`switch::NVIDIA_DEFAULTS`),

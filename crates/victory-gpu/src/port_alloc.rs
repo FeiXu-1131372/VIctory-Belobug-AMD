@@ -97,6 +97,93 @@ pub fn on() -> bool {
     mode() != 0
 }
 
+/// The least alignment the frame allocator hands its pieces out with
+/// (`VICTORY_ALLOC_ALIGN`, in bytes: a power of two from 8 to 256; off by
+/// default, 0), by its patched entries (`victory_loader::alloc_sites`).
+///
+/// Why: the allocator places the title's buffer views at ring positions in
+/// its 174 MB heap, many on 4 or 8 bytes. A host raw view starts on 16
+/// bytes (D3D12's raw view alignment), and a card without raw twins makes
+/// structured views raw: each such view got a copy of its own bytes
+/// (`shadow::exact`, some 350 new a frame in the world, each its own
+/// refreshed copy). With pieces on 16 bytes, a view at a piece's start is
+/// on an element of the heap's copy. Costs at most 12 bytes a piece (some
+/// 22,000 pieces a frame) of the allocator's chunks.
+///
+/// [guess]: the title's callers take each piece where the routine put it
+/// (the routine masks the piece's offset from its base with the alignment
+/// it is given, so any power of two is the routine's own way); nothing was
+/// found that lays two pieces out as one. Off until a run shows the
+/// picture unchanged.
+pub fn align() -> u32 {
+    static ALIGN: OnceLock<u32> = OnceLock::new();
+    // Read once, here.
+    *ALIGN.get_or_init(|| {
+        let align = std::env::var("VICTORY_ALLOC_ALIGN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|a| a.is_power_of_two() && (8..=256).contains(a))
+            .unwrap_or(0);
+        if align != 0 {
+            tracing::info!(align, "the frame allocator's pieces handed out on at least this many bytes (VICTORY_ALLOC_ALIGN)");
+        }
+        align
+    })
+}
+
+/// With [`align`]: pieces handed out and their bytes, those not on the
+/// alignment (0 if the patch works), since the last line; the bytes of the
+/// frame under way, its number, and the most of a frame since the start
+/// (the ring's high-water mark, to set against its size).
+static ALIGNED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static FRAME_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn aligned(piece: usize, size: u32, entry: u32) {
+    ALIGNED[0].fetch_add(1, Relaxed);
+    ALIGNED[1].fetch_add(u64::from(size), Relaxed);
+    // (The third entry hands out on 16 bytes of its own.)
+    let wanted = if entry == 2 { 16 } else { align() as usize };
+    if !piece.is_multiple_of(wanted) {
+        ALIGNED[2].fetch_add(1, Relaxed);
+    }
+    let frame = crate::frame::current();
+    if FRAME_BYTES[1].swap(frame, Relaxed) != frame {
+        let last = FRAME_BYTES[0].swap(0, Relaxed);
+        FRAME_BYTES[2].fetch_max(last, Relaxed);
+    }
+    FRAME_BYTES[0].fetch_add(u64::from(size), Relaxed);
+}
+
+/// The line of [`align`] alone: what was handed out, and the most of a
+/// frame against the frame ring the title made (its chunk count and bytes
+/// as the heap creator's caller stored them, image +0x75df158 and
+/// +0x75df160, game_scarlett_master.exe 1.0.2.1; see `crate::rhi_port`).
+fn aligned_line(frames: f64) {
+    let [pieces, bytes, off] = ALIGNED.each_ref().map(|n| n.swap(0, Relaxed));
+    let base = IMAGE[0].load(Relaxed);
+    let ring = (base != 0 && IMAGE[1].load(Relaxed) > 0x75df168).then(|| {
+        // SAFETY: two words of the title's image's data, mapped while it runs.
+        unsafe { (std::ptr::read_volatile((base + 0x75df158) as *const u64), std::ptr::read_volatile((base + 0x75df160) as *const u64)) }
+    });
+    let (chunks, chunk) = ring.unwrap_or_default();
+    tracing::info!(
+        "frame allocator, pieces on {} bytes (VICTORY_ALLOC_ALIGN) per frame: {:.0} pieces, {:.2} MB, {:.1} not on it; the most in one frame {:.2} MB,          of a ring of {chunks} chunks of {} KiB ({:.1} MB)",
+        align(),
+        pieces as f64 / frames,
+        bytes as f64 / frames / 1e6,
+        off as f64 / frames,
+        FRAME_BYTES[2].load(Relaxed) as f64 / 1e6,
+        chunk >> 10,
+        (chunks * chunk) as f64 / 1e6
+    );
+}
+
+/// Whether the title's allocator entries are to be patched: for the
+/// journal, or for [`align`].
+pub fn patched() -> bool {
+    on() || align() != 0
+}
+
 /// Whether the check runs (`=2`).
 fn check() -> bool {
     mode() == 2
@@ -502,6 +589,14 @@ static LOOKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// chunk's first byte in `chunk` (the entries leave there what their routine
 /// did: not read).
 extern "system" fn noted(piece: usize, size: u32, entry: u32, chunk: usize) {
+    // With the alignment, counted ([`aligned_line`]); patched for it
+    // alone, nothing else.
+    if align() != 0 && entry != NODE {
+        aligned(piece, size, entry);
+    }
+    if !on() {
+        return;
+    }
     HANDED[(entry as usize).min(ENTRIES - 1)].fetch_add(1, Relaxed);
     let end = piece.saturating_add(size as usize);
     let Some(m) = maps().filter(|m| size != 0 && piece >= m.base && end <= m.base + m.blocks * BLOCK) else {
@@ -1073,6 +1168,9 @@ fn writers() -> String {
 
 /// With the frame line: the journal per frame over `frames`.
 pub(crate) fn line(frames: f64) {
+    if align() != 0 && frames > 0.0 {
+        aligned_line(frames);
+    }
     if !on() {
         return;
     }
