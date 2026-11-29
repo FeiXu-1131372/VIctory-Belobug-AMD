@@ -191,6 +191,32 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// The take's copies are shared out among threads from this many bytes
+/// (`VICTORY_TAKE_WIDE_KB=<KiB>`, alternated by `VICTORY_AB`; off by default
+/// until measured, when they are from 4 MiB).
+///
+/// In 365 the take held the submitting thread 3.1 ms a frame in 16 calls,
+/// for about 20 MB: about 1.3 MB a call, below 4 MiB, so copied by that
+/// thread alone.
+///
+/// Measured flat (366, `[touched-take-1130]`): twice the takes shared out,
+/// their copies 2.6-2.8 ms either way; the bytes bound them.
+fn take_wide_from() -> usize {
+    static KB: OnceLock<usize> = OnceLock::new();
+    let kb = *KB.get_or_init(|| std::env::var("VICTORY_TAKE_WIDE_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if kb > 0 && crate::toggled!("VICTORY_TAKE_WIDE_KB") { kb << 10 } else { 4 << 20 }
+}
+
+/// The take's parts, nanoseconds summed: 0 the plan, 1 its memory, 2 the
+/// pairs, 3 the copies; 4 takes, 5 of them whose copies were shared out.
+pub(super) static TAKE_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn take_lap(at: &mut std::time::Instant, part: usize) {
+    let now = std::time::Instant::now();
+    TAKE_PARTS[part].fetch_add((now - *at).as_nanos() as u64, Ordering::Relaxed);
+    *at = now;
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -213,7 +239,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
+    let mut lap = began;
+    take_lap(&mut lap, 0);
     let memory = memory(host, at)?;
+    take_lap(&mut lap, 1);
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -247,10 +276,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
+    take_lap(&mut lap, 2);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    let most = take_wide_from();
+    if moves.iter().map(|m| m.2).sum::<usize>() > most {
+        TAKE_PARTS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    crate::shadow::copy_all_from(moves, most);
+    take_lap(&mut lap, 3);
+    TAKE_PARTS[4].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

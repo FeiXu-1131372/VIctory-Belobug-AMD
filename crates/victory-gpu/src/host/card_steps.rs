@@ -655,6 +655,11 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            lap(None);
+            PARTS[7].fetch_add(1, Ordering::Relaxed);
+        }
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -662,10 +667,19 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
+        #[cfg(feature = "diagnostics")]
+        lap(Some(0));
         let looked = crate::timeline::span("steps on the card: whether in the way");
-        blocked_by(&written, runs, false)?;
+        let blocked = blocked_by(&written, runs, false);
+        #[cfg(feature = "diagnostics")]
+        if blocked.is_none() {
+            lap(Some(1));
+        }
+        blocked?;
         let read = copied_read(&copies, runs);
         looked.end();
+        #[cfg(feature = "diagnostics")]
+        lap(Some(1));
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
@@ -686,7 +700,10 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = plan(&does, stage(), placed_order(), &mut None);
+        #[cfg(feature = "diagnostics")]
+        lap(Some(2));
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -777,6 +794,8 @@ impl Host {
                 to,
             });
         }
+        #[cfg(feature = "diagnostics")]
+        lap(Some(3));
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -797,12 +816,20 @@ impl Host {
             }
         }
         for (shadow, from, to) in spans.into_values() {
+            #[cfg(feature = "diagnostics")]
+            {
+                PARTS[10].fetch_add(1, Ordering::Relaxed);
+                PARTS[11].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        lap(Some(4));
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                crate::rhi_port::copied(*dst, op.len);
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
@@ -830,6 +857,8 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        #[cfg(feature = "diagnostics")]
+        lap(Some(5));
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
@@ -852,6 +881,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        #[cfg(feature = "diagnostics")]
+        {
+            lap(Some(6));
+            PARTS[8].fetch_add(1, Ordering::Relaxed);
+            PARTS[9].fetch_add(ops.len() as u64, Ordering::Relaxed);
+        }
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
@@ -896,9 +931,54 @@ fn noted(ops: &[Op]) {
 }
 
 /// For the frame-rate line.
+/// Diagnostics: the planning of steps done on the card by part, ns: 0
+/// what was written taken from the line, 1 whether in the way, 2 the steps
+/// and their plan, 3 what holds their bytes, 4 the refreshes, 5 the
+/// list recorded, 6 the slots; 7 calls, 8 calls with steps taken, 9 steps
+/// taken, 10 refreshes, 11 their bytes.
+#[cfg(feature = "diagnostics")]
+static PARTS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// When this thread's last [`PARTS`] part ended.
+    static AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Adds the time since the last part to [`PARTS`] `part` (`None`: only
+/// starts the clock).
+#[cfg(feature = "diagnostics")]
+fn lap(part: Option<usize>) {
+    let now = std::time::Instant::now();
+    if let (Some(part), Some(was)) = (part, AT.with(|a| a.replace(Some(now)))) {
+        PARTS[part].fetch_add((now - was).as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let p: Vec<f64> = PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "steps done on the card, planned per frame: {:.0} calls, {:.0} of them taking {:.0} steps; {:.2} ms what was written \
+             taken, {:.2} whether in the way, {:.2} the steps and their plan, {:.2} what holds their bytes, {:.2} the refreshes \
+             ({:.0}, {:.1} MB), {:.2} the list recorded, {:.2} the slots",
+            p[7],
+            p[8],
+            p[9],
+            p[0] / 1e6,
+            p[1] / 1e6,
+            p[2] / 1e6,
+            p[3] / 1e6,
+            p[4] / 1e6,
+            p[10],
+            p[11] / 1e6,
+            p[5] / 1e6,
+            p[6] / 1e6,
+        );
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(

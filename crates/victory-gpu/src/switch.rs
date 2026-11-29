@@ -76,7 +76,7 @@ pub(crate) fn nvidia_card() -> bool {
 /// about 2 ms less a frame. Without resizable BAR the driver offers no such
 /// memory and the windows go to the card as before.
 #[cfg(windows)]
-pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 11] = [
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 12] = [
     ("VICTORY_CARD_WINDOWS_MB", "4096"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
@@ -105,6 +105,11 @@ pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 11] = [
     // ~5,500, the rooms right, 55-58 ms a frame late in the run; up to 3 GiB
     // of card memory. Without the builder nothing faults this many pages.
     ("VICTORY_MEMORY_FAULT_PAGES", "49152"),
+    // Joined after two in-run alternations (379, 380; `[written-only-1130]`):
+    // the refresh rounds halved (40 to 20 a frame), the submitting thread's
+    // work 1.7 ms a frame less in 380's calm seconds (45.2 to 43.5, 21 and
+    // 17 seconds), the picture right.
+    ("VICTORY_ROUND_WRITTEN_ONLY", "1"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and

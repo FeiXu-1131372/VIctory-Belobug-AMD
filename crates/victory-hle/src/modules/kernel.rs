@@ -425,11 +425,76 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// Whether the title's lowest priorities are raised now ([`title_priority`]):
+/// unless `VICTORY_TITLE_PRIORITIES=0` (as `scripts/play.ps1` sets it); with
+/// `VICTORY_AB` naming it (diagnostics), on and off while the title runs.
+fn priorities_raised() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = victory_gpu::switched("VICTORY_TITLE_PRIORITIES") {
+        return on;
+    }
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"))
+}
+
+/// Diagnostics: the title's threads whose priority it set among the lowest
+/// two, by thread id (a handle of ours, the priority asked), set again when
+/// `VICTORY_AB` turns `VICTORY_TITLE_PRIORITIES` (the streaming pager is one:
+/// the baseline's slow frames had the title waiting for its loads,
+/// `docs/findings-nvidia.md`).
+#[cfg(all(windows, feature = "diagnostics"))]
+static LOWEST_SET: std::sync::Mutex<Vec<(u32, usize, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// See [`LOWEST_SET`].
+#[cfg(all(windows, feature = "diagnostics"))]
+fn priorities_switched(switch: &str, was: bool, is: bool) {
+    if switch != "VICTORY_TITLE_PRIORITIES" || was == is {
+        return;
+    }
+    let all = LOWEST_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = 0;
+    for &(_, handle, asked) in all.iter() {
+        let priority = if is { title_priority(asked) } else { asked };
+        // SAFETY: a handle of ours to the title's thread, kept open.
+        set += unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(handle as *mut c_void, priority) }.min(1);
+    }
+    tracing::info!(threads = all.len(), set, raised = is, "the title's lowest thread priorities set again (VICTORY_TITLE_PRIORITIES, VICTORY_AB)");
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if victory_gpu::switched("VICTORY_TITLE_PRIORITIES").is_some() {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId};
+        static LISTENING: std::sync::Once = std::sync::Once::new();
+        LISTENING.call_once(|| victory_gpu::on_switch_change(priorities_switched));
+        // SAFETY: the title passes a thread handle.
+        let id = unsafe { GetThreadId(thread) };
+        let mut all = LOWEST_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let known = all.iter().position(|e| e.0 == id);
+        if (-15..=-2).contains(&priority) {
+            match known {
+                Some(i) => all[i].2 = priority,
+                None => {
+                    let mut ours = std::ptr::null_mut();
+                    // SAFETY: the title's handle (a pseudo-handle names this
+                    // thread, which is the one asking), into one of ours.
+                    let made = unsafe {
+                        DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &mut ours, 0, 0, DUPLICATE_SAME_ACCESS)
+                    };
+                    if made != 0 {
+                        all.push((id, ours as usize, priority));
+                    }
+                }
+            }
+        } else if let Some(i) = known {
+            let (_, handle, _) = all.remove(i);
+            // SAFETY: ours, made above.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as *mut c_void) };
+        }
+    }
+    let priority = if priorities_raised() { title_priority(priority) } else { priority };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }

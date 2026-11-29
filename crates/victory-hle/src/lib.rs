@@ -40,6 +40,9 @@ pub use victory_gpu::port_descriptors;
 /// entries call, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_alloc;
+/// The title's image, for the writers' census (`VICTORY_RHI_CENSUS`).
+#[cfg(windows)]
+pub use victory_gpu::title_image;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

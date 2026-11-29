@@ -33,6 +33,39 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_UPCOPY_CHECK=rest`: the look at rest alone, and in a diagnostics
+/// build with `VICTORY_AB` only once its phases are over
+/// (`VICTORY_AB_PHASES`). Nothing else of the check is on, so the run is as
+/// without it until then: no look at each send, pulls and sends beside as
+/// they are. (Without the looks at each send, the declared ranges and the
+/// fetches are not known: the kinds come from the copy itself.)
+pub(crate) fn rest_due() -> bool {
+    static REST: OnceLock<bool> = OnceLock::new();
+    if !*REST.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "rest")) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("VICTORY_AB").is_some() && !crate::ab::ended() {
+        return false;
+    }
+    true
+}
+
+/// The kinds of copy what differs at rest is told by: write-combined with
+/// shader writes left on the card (`VICTORY_WC_NO_BACK`), others declared
+/// to shaders as written, never declared.
+const KINDS: [&str; 3] = ["write-combined, shader writes left on the card", "declared as written", "never declared as written"];
+
+fn kind(shadow: &Shadow) -> usize {
+    if shadow.wc_kept() {
+        0
+    } else if shadow.written() {
+        1
+    } else {
+        2
+    }
+}
+
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
 /// from `at`, beside `was` (what the CPU's side held when both were known to
 /// be alike) and `new` (what the title has there now). Where the two are
@@ -581,9 +614,34 @@ fn look(host: &Host) -> Option<u64> {
     if differs.is_empty() {
         return Some(0);
     }
-    // Per copy, what stands where, of a few pieces.
+    // By kind: copies, pieces, words.
+    let mut kinds: [(std::collections::HashSet<u64>, u64, u64); 3] = Default::default();
+    for d in &differs {
+        let k = &mut kinds[kind(&d.shadow)];
+        k.0.insert(d.shadow.id());
+        k.1 += 1;
+        k.2 += u64::from(d.words);
+    }
+    tracing::warn!(
+        "up-copy check at rest, by kind of copy: {}",
+        KINDS
+            .iter()
+            .zip(&kinds)
+            .map(|(name, k)| format!("{name}: {} copies, {} pieces, {} words", k.0.len(), k.1, k.2))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    // Per copy, what stands where, of a few pieces: a piece of each copy
+    // first, the largest first.
     const SHOWN: usize = 64;
-    let shown = &differs[..differs.len().min(SHOWN)];
+    let mut order: Vec<usize> = (0..differs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(differs[i].words));
+    let mut seen = std::collections::HashSet::new();
+    let (first, rest): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|&i| seen.insert(differs[i].shadow.id()));
+    let shown: Vec<&Differs> = first.into_iter().chain(rest).take(SHOWN).map(|i| &differs[i]).collect();
+    // Of the words shown, per kind: title memory as the CPU's side, as the
+    // card, neither.
+    let mut told = [[0u64; 3]; 3];
     let (held, data) = host.shared_buffer((SHOWN * PIECE) as u64)?;
     run(host, |list| {
         for (i, d) in shown.iter().enumerate() {
@@ -628,6 +686,10 @@ fn look(host: &Host) -> Option<u64> {
         let Some((at, c, h, t)) = first else {
             continue;
         };
+        let k = kind(&d.shadow);
+        told[k][0] += as_cpu;
+        told[k][1] += as_card;
+        told[k][2] += other;
         if let Some(e) = by.get_mut(&d.shadow.span())
             && e.2.len() < 6
         {
@@ -638,10 +700,21 @@ fn look(host: &Host) -> Option<u64> {
                 d.at + low,
                 d.at + high + 4,
                 if mapped { "" } else { ", not all mapped" },
-                known(d.shadow.id(), d.at + at)
+                if on() { known(d.shadow.id(), d.at + at) } else { KINDS[k].to_string() }
             ));
         }
     }
+    tracing::warn!(
+        "up-copy check at rest, the words of {} pieces looked at in title memory, by kind of copy (as the CPU's side: the card \
+         holds what the title has not; as the card: the CPU's side is older than both; neither): {}",
+        shown.len(),
+        KINDS
+            .iter()
+            .zip(&told)
+            .map(|(name, t)| format!("{name}: {}, {}, {}", t[0], t[1], t[2]))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
     let mut by: Vec<_> = by.into_iter().collect();
     by.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
     for ((start, len), (words, pieces, some)) in by.into_iter().take(16) {

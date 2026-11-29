@@ -33,6 +33,22 @@ fn asked() -> Option<&'static Asked> {
 /// The switches that are on now, a bit each.
 static BITS: AtomicU32 = AtomicU32::new(0);
 
+/// Called at each phase change, for each switch, with what it was and is
+/// ([`listen`]).
+type Listener = fn(&str, bool, bool);
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
+
+/// `f` is called at each phase change, after the switches changed, with each
+/// switch and what it was and is: for what is set once and must be set
+/// again when its switch changes (the title's thread priorities,
+/// `victory-hle`).
+pub(crate) fn listen(f: Listener) {
+    let mut all = LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(&f) {
+        all.push(f);
+    }
+}
+
 /// Whether `switch` is on now, if it is one of those that change.
 pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
@@ -96,10 +112,26 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
+    if ENDED.load(Relaxed) {
+        return;
+    }
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
     let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    // `VICTORY_AB_DRAWS=<n>`: the phases begin at the first frame of at least
+    // so many draws (the world), every switch off until then. Loading is
+    // when the title crashed in 352-355 and 360 (a null write in its own
+    // code), with switches that change our timing flipped meanwhile.
+    if phase.is_none() {
+        static LEAST: OnceLock<u64> = OnceLock::new();
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let least = *LEAST.get_or_init(|| std::env::var("VICTORY_AB_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        let this = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
+        if this < least {
+            return;
+        }
+    }
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
         number: 0,
@@ -119,7 +151,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         return;
     }
     let bits = |number: u64| combination(number, asked.switches.len());
-    let (was, will) = (bits(p.number), bits(number));
+    let over = most_phases().is_some_and(|most| number >= most);
+    let (was, will) = (bits(p.number), if over { 0 } else { bits(number) });
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
@@ -136,8 +169,36 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         }
     }
     BITS.store(will, Relaxed);
+    let listeners = LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (n, group) in asked.switches.iter().enumerate() {
+        for switch in group.split('+').map(str::trim) {
+            for f in &listeners {
+                f(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+            }
+        }
+    }
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
+    if over {
+        ENDED.store(true, Relaxed);
+        tracing::info!("A/B phases over after {number} (VICTORY_AB_PHASES): every switch off from here");
+    }
+}
+
+/// `VICTORY_AB_PHASES=<n>`: after so many phases every switch is off for the
+/// rest of the run, and [`ended`] says so (for a look that would spoil the
+/// phases' timing, such as `VICTORY_UPCOPY_CHECK=rest`). Unset, the phases
+/// go on to the end.
+fn most_phases() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_AB_PHASES").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+}
+
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the phases are over ([`most_phases`]).
+pub(crate) fn ended() -> bool {
+    ENDED.load(Relaxed)
 }
 
 #[cfg(test)]
