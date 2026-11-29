@@ -26,9 +26,21 @@
 #   "press": "Enter", "every": 3, "for": 600
 #                   one key again and again, in place of "keys": the films and
 #                   start screens want A (Enter) pressed until the world is up
+#   "during": "..." keys in "keys"' form written when the step STARTS, pressed while it
+#                   waits (walk until a log line shows; "keys" go when it is met)
 #   "shot": true    a picture now (the `shot` file in the capture folder), saved as <n>-<name>.png
 #   "shots_every": s   pictures while the step waits, <n>-<name>-waitNNN.png
 #   "stop": true    the run ends after this step
+#
+# "draws" is met by two frame lines in a row at n or more: one line alone came
+# from a loading screen (302 walked during loading, then stood for 8 minutes).
+#
+# The player is never left standing: a scene may give "play", a loop of keys
+#   "play": { "keys": "0-2:L,2-3:A,3-4:D,4-6:J", "period": 10 }
+# (times within one period). From the first step met with a "draws" or "log"
+# wait (the world is up) the loop runs without a break: after a step's own
+# "keys" end it resumes, and a step's "during" keys stand in for it while that
+# step waits. A loop that comes back where it began keeps each A/B phase alike.
 #
 # Everything a run makes goes to F:\Dev\victory-data\scenarios\<scene>-<stamp>\:
 # keys.txt, shots\, steps.jsonl (one line per step) and result.json.
@@ -98,7 +110,7 @@ for ($i = 0; $i -lt $steps.Count; $i++) {
     if ($waits.Count -gt 1) { $problems += "step $($i + 1): waits for more than one thing ($($waits -join ', '))" }
     if ($s.log) { try { [void][regex]::new([string]$s.log) } catch { $problems += "step $($i + 1): the log pattern does not read" } }
     if (($s.shot -or $s.shots_every) -and -not $capture) { $problems += "step $($i + 1): asks for pictures, but the scene has `"capture`": false" }
-    $known = 'name', 'after', 'draws', 'log', 'enough', 'timeout', 'keys', 'press', 'every', 'for', 'hold', 'shot', 'shots_every', 'stop'
+    $known = 'name', 'after', 'draws', 'log', 'enough', 'timeout', 'keys', 'during', 'press', 'every', 'for', 'hold', 'shot', 'shots_every', 'stop'
     if ($s.hold -and -not ([double]$s.hold -gt 0 -and [double]$s.hold -lt [double]$s.every)) { $problems += "step $($i + 1): `"hold`" must be above 0 and under `"every`", so the key is let go between presses" }
     foreach ($p in $s.PSObject.Properties.Name) { if ($known -notcontains $p) { $problems += "step $($i + 1): unknown field `"$p`"" } }
     if ($s.press -and $s.PSObject.Properties.Name -contains 'keys') { $problems += "step $($i + 1): gives both `"keys`" and `"press`"" }
@@ -124,6 +136,39 @@ for ($i = 0; $i -lt $steps.Count; $i++) {
         $stepKeys[$i] = [string]$s.keys
     }
 }
+# "play": the loop of keys that keeps the player busy between steps (above).
+$playKeys = if ($spec.play -and $spec.play.keys) { [string]$spec.play.keys } else { '' }
+$playPeriod = if ($spec.play -and $spec.play.period) { [double]$spec.play.period } else { 0 }
+if ($playKeys -and $playPeriod -le 0) { $problems += '"play" needs a "period" (seconds) above 0' }
+# The loop written out from $from s for the rest of the run, after $lead keys.
+function Get-PlayKeys([double]$from, [string]$lead = '') {
+    if (-not $playKeys) { return $lead }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $out = @()
+    if ($lead) { $out += $lead }
+    for ($n = 0; $from + $n * $playPeriod -lt $Minutes * 60; $n++) {
+        foreach ($e in $playKeys.Split(',')) {
+            $at, $key = $e.Split(':', 2)
+            $a, $b = $at.Split('-', 2)
+            if (-not $b) { $b = [string]([double]$a + 0.2) }
+            $out += '{0}-{1}:{2}' -f ($from + $n * $playPeriod + [double]$a).ToString($inv), ($from + $n * $playPeriod + [double]$b).ToString($inv), $key.Trim()
+        }
+    }
+    return $out -join ','
+}
+# When the last of a keys list lets go: the loop resumes from there.
+function Get-KeysEnd([string]$list) {
+    $end = 0.0
+    foreach ($e in ($list -split ',')) {
+        $at = ($e.Split(':', 2))[0]
+        if (-not $at) { continue }
+        $parts = $at.Split('-', 2)
+        $t = if ($parts.Count -gt 1) { [double]$parts[1] } else { [double]$parts[0] + 0.2 }
+        if ($t -gt $end) { $end = $t }
+    }
+    return $end
+}
+$playing = $false
 # "drive": true keeps the run open after its steps, until its minutes are up or
 # drive.ps1 stops it: an agent then looks at pictures and presses keys itself.
 $drive = [bool]$spec.drive
@@ -289,6 +334,8 @@ for ($i = 0; $i -lt $steps.Count -and -not $run.HasExited; $i++) {
     $nextEnough = Get-Date
     $met = $false
     $why = ''
+    $runOfDraws = 0
+    if ($s.PSObject.Properties.Name -contains 'during') { Write-Keys ([string]$s.during) }
     if ($s.log) {
         $earlier = $seen | Where-Object { [regex]::IsMatch($_, [string]$s.log) } | Select-Object -First 1
         if ($earlier) { $met = $true; $why = 'log, seen earlier: ' + $earlier.Substring(0, [Math]::Min(160, $earlier.Length)) }
@@ -301,7 +348,10 @@ for ($i = 0; $i -lt $steps.Count -and -not $run.HasExited; $i++) {
             if ($met) { continue }
             if ($s.draws) {
                 $f = $frameRe.Match($line)
-                if ($f.Success -and [int]$f.Groups['draws'].Value -ge [int]$s.draws) { $met = $true; $why = "$($f.Groups['draws'].Value) draws a frame" }
+                if ($f.Success) {
+                    $runOfDraws = if ([int]$f.Groups['draws'].Value -ge [int]$s.draws) { $runOfDraws + 1 } else { 0 }
+                    if ($runOfDraws -ge 2) { $met = $true; $why = "$($f.Groups['draws'].Value) draws a frame, twice in a row" }
+                }
             } elseif ($s.log -and [regex]::IsMatch($line, [string]$s.log)) {
                 $met = $true; $why = 'log: ' + $line.Substring(0, [Math]::Min(160, $line.Length))
             }
@@ -334,7 +384,14 @@ for ($i = 0; $i -lt $steps.Count -and -not $run.HasExited; $i++) {
     $at = Get-Date
     $shotFile = $null
     if ($met) {
-        if ($stepKeys.ContainsKey($i)) { Write-Keys $stepKeys[$i] }
+        # The world is up once a "draws" or "log" wait is met: the loop starts.
+        if ($playKeys -and -not $playing -and ($s.draws -or $s.log)) { $playing = $true; $startPlay = $true } else { $startPlay = $false }
+        if ($stepKeys.ContainsKey($i)) {
+            $own = $stepKeys[$i]
+            Write-Keys $(if ($playing) { Get-PlayKeys (Get-KeysEnd $own) $own } else { $own })
+        } elseif ($playing -and ($startPlay -or $s.PSObject.Properties.Name -contains 'during')) {
+            Write-Keys (Get-PlayKeys 0)
+        }
         if ($s.shot) {
             Request-Shot $tag
             $shotFile = Wait-Shot $tag 20

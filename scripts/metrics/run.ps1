@@ -56,6 +56,13 @@ if ($building.Count -and -not $Force) {
     Write-Host 'Wait for it, or pass -Force if you know it is idle.'
     exit 4
 }
+# A claim on the next slot (busy.next, written by work that has priority) holds every
+# other run back until its owner has taken the lock and removed it.
+$next = 'F:\Dev\victory-data\busy.next'
+if ((Test-Path $next) -and -not $Force) {
+    Write-Host "the next slot is claimed: $(Get-Content $next -ErrorAction SilentlyContinue | Select-Object -First 1)" -ForegroundColor Yellow
+    exit 4
+}
 if ((Test-Path $busy) -and -not $Force) {
     $who = Get-Content $busy -ErrorAction SilentlyContinue | Select-Object -First 1
     # A lock whose process is gone is a lock left by a run that ended badly (an
