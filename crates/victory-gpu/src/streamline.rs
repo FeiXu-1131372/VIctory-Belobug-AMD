@@ -751,8 +751,59 @@ pub fn fsr_too() -> bool {
 
 /// With [`fsr_too`], whether FidelityFX's own buffers keep their shaders'
 /// writes on the card (`VICTORY_DLSS_FSR_TOO` other than `2`).
+/// Without DLSS (the title's FidelityFX the only upscaler), whether they do
+/// is [`fsr_own_plain`].
 pub(crate) fn fsr_own_on_card() -> bool {
-    fsr_too_mode().1
+    if upscaling() { fsr_too_mode().1 } else { fsr_own_plain() }
+}
+
+/// `VICTORY_FSR_OWN_ON_CARD=1`, on an NVIDIA card only, off by default:
+/// without DLSS too, what FidelityFX's shaders write into the buffers it
+/// made itself (of `VICTORY_WC_NO_BACK_MIN_KB` and more) stays on the card,
+/// as [`fsr_too`] has it under DLSS (8879f20, 638a1e0). Plain runs land
+/// FSR4's 21 MB buffer every frame (178: 21.4 MB a frame copied back); no CPU
+/// code of the title reads it (`[readtrap-1129]`), and leaving it on the
+/// card by its size (`VICTORY_NO_BACK_LEN`, 134-136, 155) gave the same shots
+/// and a frame 2.4-3.1 ms shorter. Named in `VICTORY_AB`, it alternates.
+pub(crate) fn fsr_own_plain() -> bool {
+    if !crate::switch::nvidia_card() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FSR_OWN_ON_CARD") {
+        return on;
+    }
+    fsr_own_plain_set()
+}
+
+/// `VICTORY_FSR_OWN_ON_CARD=1` as set.
+fn fsr_own_plain_set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FSR_OWN_ON_CARD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(nvidia = crate::switch::nvidia_card(), "FidelityFX's own buffers keep their shaders' writes on the card without DLSS too (VICTORY_FSR_OWN_ON_CARD=1)");
+        }
+        on
+    })
+}
+
+/// Whether the title's FidelityFX imports go through ours: with DLSS or
+/// frame generation ([`serving`]), or for [`fsr_own_plain`] (set, or named
+/// in `VICTORY_AB`), whose buffers are told apart in ours
+/// ([`upscaler_calls`]). Without DLSS ours only pass the calls on.
+pub fn fidelityfx_hooked() -> bool {
+    if serving() {
+        return true;
+    }
+    if !crate::switch::nvidia_card() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_FSR_OWN_ON_CARD").is_some() {
+        return true;
+    }
+    fsr_own_plain_set()
 }
 
 /// [`fsr_too`] and [`fsr_own_on_card`].

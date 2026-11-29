@@ -235,8 +235,9 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    // With DLSS or frame generation, the title's imports of its FidelityFX
-    // loader go through ours (`fidelityfx_sl`); as they are otherwise.
+    // With DLSS or frame generation (or `VICTORY_FSR_OWN_ON_CARD`), the
+    // title's imports of its FidelityFX loader go through ours
+    // (`fidelityfx_sl`); as they are otherwise.
     let interposed = victory_hle::modules::fidelityfx_sl::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {

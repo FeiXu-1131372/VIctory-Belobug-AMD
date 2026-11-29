@@ -137,7 +137,9 @@ macro_rules! once {
 }
 
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
-/// DLSS or frame generation is on, keeping what `inner` binds them to (the
+/// DLSS or frame generation is on, or `VICTORY_FSR_OWN_ON_CARD` (whose
+/// calls ours only pass on, telling the buffers made in them apart),
+/// keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
 pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
@@ -146,7 +148,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::fidelityfx_hooked() {
             return found;
         }
         match (&found, symbol) {
@@ -170,7 +172,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
         ffxQuery as *const () as usize,
         ffxDispatch as *const () as usize,
     ][i];
-    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation / VICTORY_FSR_OWN_ON_CARD)");
     Some(ours)
 }
 
@@ -209,7 +211,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     };
     // SAFETY: the title passes a chain of descriptions.
     let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
+    // Without DLSS or frame generation (`VICTORY_FSR_OWN_ON_CARD`) ours only
+    // pass the calls on.
+    if !upscaler || !streamline::serving() {
         return call(desc);
     }
     // SAFETY: an upscaler description, by its type.
@@ -306,7 +310,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let own = || streamline::upscaler_calls(|| unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) });
-    if context.is_null() || desc.is_null() {
+    if context.is_null() || desc.is_null() || !streamline::serving() {
         return own();
     }
     // SAFETY: the title passes a description and its context.
