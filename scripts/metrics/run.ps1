@@ -118,6 +118,23 @@ if (-not $Force) {
         }
         Start-Sleep -Seconds 15
     }
+    # Another program working the card (an image generator) slows every frame and spoils
+    # the figures (335: the relay waited 18-20 ms a frame for the card). Wait, the same
+    # way, for the card to be idle: two readings in a row under 15 % busy.
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($smi) {
+        $idle = 0; $saidGpu = $false
+        while ((Get-Date) -lt $waitUntil) {
+            $busyPct = [int]((& $smi.Source --query-gpu=utilization.gpu --format=csv,noheader,nounits | Select-Object -First 1) -as [int])
+            if ($busyPct -lt 15) { $idle++ } else { $idle = 0 }
+            if ($idle -ge 2) { break }
+            if ($busyPct -ge 15 -and -not $saidGpu) {
+                Write-Host "the card is $busyPct % busy with other work: waiting for it to be idle." -ForegroundColor Yellow
+                $saidGpu = $true
+            }
+            Start-Sleep -Seconds 5
+        }
+    }
     if ($null -ne $freeGB -and $freeGB -lt $MinFreeCommitGB) {
         Write-Host ("only {0:N1} GB of commit is free, and a run needs about {1} GB." -f $freeGB, $MinFreeCommitGB) -ForegroundColor Yellow
         Write-Host 'It would die on the start screens, as one did with 17 MB free. Restart the PC if it has been up for days, or raise the page file, then try again. -Force starts anyway.' -ForegroundColor Yellow
