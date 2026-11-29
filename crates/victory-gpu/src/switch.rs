@@ -76,7 +76,7 @@ pub(crate) fn nvidia_card() -> bool {
 /// about 2 ms less a frame. Without resizable BAR the driver offers no such
 /// memory and the windows go to the card as before.
 #[cfg(windows)]
-pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 9] = [
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 10] = [
     ("VICTORY_CARD_WINDOWS_MB", "4096"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
@@ -89,6 +89,12 @@ pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 9] = [
     // scene's draws as covariate): -2.7 to -3.0 +-0.9 ms a frame. The lists'
     // closing moves to the thread that settles flights.
     ("VICTORY_CLOSED_LISTS", "1"),
+    // Joined after two in-run alternations (366, 367; `[touched-take-1130]`):
+    // the copies in the card's memory 2.5-3.7 ms a frame less on the
+    // submitting thread, the walk over some 3,600 copies 16 times a frame
+    // gone, the same ranges taken, the picture right. The frame's own
+    // figure did not settle (few calm seconds per combination).
+    ("VICTORY_CARD_TOUCHED", "1"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and

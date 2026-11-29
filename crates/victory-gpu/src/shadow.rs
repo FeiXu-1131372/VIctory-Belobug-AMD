@@ -453,10 +453,10 @@ fn card_touched_list() -> bool {
     card_touched_set()
 }
 
-/// `VICTORY_CARD_TOUCHED=1` as set.
+/// `VICTORY_CARD_TOUCHED=1` as set, or on NVIDIA by default.
 fn card_touched_set() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::or_nvidia("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
 }
 
 /// Whether slots, places ([`TOUCHED_SLAB`]) and bits ([`TOUCHED_BITS`]) are
