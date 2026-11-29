@@ -2068,7 +2068,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    in_job(job);
                 }
             });
         }
@@ -2120,6 +2120,19 @@ pub(crate) fn wide_lane_line(frames: f64) -> String {
     )
 }
 
+thread_local! {
+    /// How deep this thread is in [`wide`] jobs: a job that calls [`wide`]
+    /// again waits for its own jobs only.
+    static IN_JOB: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `job` marked as a [`wide`] job on this thread ([`IN_JOB`]).
+fn in_job(job: Job) {
+    IN_JOB.with(|d| d.set(d.get() + 1));
+    job();
+    IN_JOB.with(|d| d.set(d.get() - 1));
+}
+
 /// The first job of `batch` in `queue`, taken.
 fn take_own(queue: &mut std::collections::VecDeque<(usize, Job)>, batch: usize) -> Option<(usize, Job)> {
     let at = queue.iter().position(|(b, _)| *b == batch)?;
@@ -2136,6 +2149,12 @@ fn wide(jobs: Vec<Job>) {
 /// [`wide`]; `lane`: the caller is the submitting thread (for the counts),
 /// `own`: [`wide_own`].
 fn wide_as(jobs: Vec<Job>, lane: bool, own: bool) {
+    // Called from inside a job (`take_all` in a refresh, say), the caller
+    // holds that job's locks (a copy's `copied`): running another caller's
+    // job while it waits can lock the same one again and never return
+    // (360-361: the title's 30 s watchdog at +0x23cf683). So a nested call
+    // takes its own jobs only, first.
+    let own = own || IN_JOB.with(std::cell::Cell::get) > 0;
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -2186,7 +2205,7 @@ fn wide_as(jobs: Vec<Job>, lane: bool, own: bool) {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
                 #[cfg(feature = "diagnostics")]
                 let began = lane.then(std::time::Instant::now);
-                job();
+                in_job(job);
                 #[cfg(feature = "diagnostics")]
                 if let Some(began) = began {
                     WIDE_LANE[usize::from(of == batch)].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
