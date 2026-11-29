@@ -112,11 +112,12 @@ const FAULTS_ALL: usize = 2048;
 /// seconds into the world (run bvh2, 2026-11-28), and from then on 70 to 290
 /// pages a frame read zeros or dropped their stores for the rest of the run.
 /// shortcut: a bigger number, not a better rule for which faults are real.
+/// On NVIDIA 16,384 by default (`crate::switch::NVIDIA_DEFAULTS`, run
+/// rt-faults: 2.7 fps with the builder became 13.5).
 fn faults_all() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_MEMORY_FAULT_PAGES")
-            .ok()
+        crate::switch::or_nvidia("VICTORY_MEMORY_FAULT_PAGES")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(FAULTS_ALL)
     })

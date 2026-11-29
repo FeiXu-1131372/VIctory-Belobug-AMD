@@ -76,7 +76,7 @@ pub(crate) fn nvidia_card() -> bool {
 /// about 2 ms less a frame. Without resizable BAR the driver offers no such
 /// memory and the windows go to the card as before.
 #[cfg(windows)]
-pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 10] = [
+pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 11] = [
     ("VICTORY_CARD_WINDOWS_MB", "4096"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
@@ -95,6 +95,13 @@ pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 10] = [
     // gone, the same ranges taken, the picture right. The frame's own
     // figure did not settle (few calm seconds per combination).
     ("VICTORY_CARD_TOUCHED", "1"),
+    // With the ray-tracing structure builder (`VICTORY_BVH_BUILDER=1`): the
+    // 2,048 pages taken from faults were gone at frame 1,957 (eyes-rt), and
+    // from then on the structures read zeros and the card took 167 ms a
+    // frame (2.7 fps). With 16,384 (rt-faults) they did not run out, and the
+    // frame was 61-71 ms, at most 1 GB of card memory. Without the builder
+    // nothing faults this many pages.
+    ("VICTORY_MEMORY_FAULT_PAGES", "16384"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and
