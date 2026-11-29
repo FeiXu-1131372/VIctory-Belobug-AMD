@@ -98,10 +98,13 @@ pub(crate) const NVIDIA_DEFAULTS: [(&str, &str); 11] = [
     // With the ray-tracing structure builder (`VICTORY_BVH_BUILDER=1`): the
     // 2,048 pages taken from faults were gone at frame 1,957 (eyes-rt), and
     // from then on the structures read zeros and the card took 167 ms a
-    // frame (2.7 fps). With 16,384 (rt-faults) they did not run out, and the
-    // frame was 61-71 ms, at most 1 GB of card memory. Without the builder
-    // nothing faults this many pages.
-    ("VICTORY_MEMORY_FAULT_PAGES", "16384"),
+    // frame (2.7 fps). 16,384 (rt-faults) ran out at frame 3,403, and taking
+    // fewer (a page on its second fault, rt-repeat) or giving the oldest back
+    // (rt-evict) darkened the rooms: the pages are the title's structures.
+    // With 49,152, the most held at all (rt-cap), 25,314 were taken by frame
+    // ~5,500, the rooms right, 55-58 ms a frame late in the run; up to 3 GiB
+    // of card memory. Without the builder nothing faults this many pages.
+    ("VICTORY_MEMORY_FAULT_PAGES", "49152"),
 ];
 
 /// The value of the setting `name`: as set, or else, on an NVIDIA card and
