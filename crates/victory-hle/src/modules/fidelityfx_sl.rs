@@ -203,7 +203,10 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
-    let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
+    // (In `upscaler_calls`: the buffers it makes are its own, run 179d.)
+    let call = |desc: *mut Header| {
+        streamline::upscaler_calls(|| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) })
+    };
     // SAFETY: the title passes a chain of descriptions.
     let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
     if !upscaler {
@@ -280,7 +283,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
+    streamline::upscaler_calls(|| unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) })
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -296,13 +299,13 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     }
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+    streamline::upscaler_calls(|| unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) })
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
-    let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
+    let own = || streamline::upscaler_calls(|| unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) });
     if context.is_null() || desc.is_null() {
         return own();
     }
@@ -319,8 +322,13 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
+    // `VICTORY_DLSS_FSR_TOO`: the title's own upscaling first, recorded into
+    // its list before DLSS's (which waits for the list's earlier calls), so
+    // DLSS writes the picture over its output. Not on a context made
+    // smaller than asked: FidelityFX would read past its tables.
+    let first = (streamline::upscaling() && !created.clamped && streamline::fsr_too()).then(&own);
     match streamline::upscale(&up) {
-        Taken::Dlss => OK,
+        Taken::Dlss => first.unwrap_or(OK),
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
@@ -333,7 +341,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         Taken::No(why) => {
             streamline::forwarded();
             refused(why);
-            own()
+            first.unwrap_or_else(own)
         }
     }
 }

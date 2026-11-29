@@ -2797,6 +2797,12 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    // A buffer the title's upscaler makes in its own calls
+    // (`crate::external::upscaler_calls`).
+    #[cfg(windows)]
+    if desc.dimension == BUFFER {
+        crate::external::buffer_made(resource.data() as u64, desc.width);
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
@@ -2824,6 +2830,10 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.desc.dimension == BUFFER {
+            crate::external::buffer_gone(self.data() as u64);
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -3106,6 +3116,25 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// The textures [`texture_at`] made for views placed in the `bytes` at
+/// `address`, but `not` (`crate::texture::host_written`): each one's place
+/// and description.
+#[cfg(windows)]
+pub(crate) fn placed_textures_in(address: u64, bytes: u64, not: usize) -> Vec<(u64, [u32; 14])> {
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..(address + bytes, [0; 14]))
+        .filter(|(_, r)| **r != not)
+        .map(|((at, desc), _)| (*at, *desc))
+        .collect()
+}
+
+/// Whether title texture `this` is a view the title placed in memory
+/// ([`texture_at`]).
+#[cfg(windows)]
+pub(crate) fn is_placed(this: This) -> bool {
+    !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The resource [`texture_at`] made for a texture placed at `address` with

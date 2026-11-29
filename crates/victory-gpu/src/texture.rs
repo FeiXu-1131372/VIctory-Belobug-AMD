@@ -560,6 +560,11 @@ pub(crate) fn host_written(resource: This) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            // Views placed there before this first write (DLSS's output, run
+            // 177: the title's views are made long before) are looked at too.
+            for (address, desc) in crate::resource::placed_textures_in(at as u64, bytes, resource as usize) {
+                placed_in_host_written(address, &desc);
+            }
         }
     }
 }

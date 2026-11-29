@@ -5367,7 +5367,15 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
+                    put.fetch_add(landed, Ordering::Relaxed);
+                    // Named as the other paths name theirs (the run's
+                    // span: what it wrote is not told by piece).
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (lo, hi) = run.iter().fold((usize::MAX, 0), |(lo, hi), p| (lo.min(p.1), hi.max(p.2)));
+                        crate::copystat::compared(run[0].0.span().0 as usize + lo, hi - lo, landed as usize);
+                    }
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -5387,6 +5395,9 @@ impl Host {
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
+                // Named as the other paths name theirs.
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::compared(shadow.span().0 as usize + lo, hi - lo, merged);
             }
         }
         land::spent(land::stat::CARD, merging);

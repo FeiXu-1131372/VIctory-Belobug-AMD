@@ -333,10 +333,74 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
-    let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
-    e.0 += 1;
-    e.1 += written as u64;
+    {
+        let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += written as u64;
+    }
+    landed(src as u64, len as u64, written as u64);
+}
+
+/// The FidelityFX upscaler's resources at the title's last upscale dispatch
+/// (`crate::streamline::upscale`): role, title address, bytes. Runs 176r and
+/// 177 (DLSS) were darker than 178 (the title's FidelityFX), and copied back
+/// 1.1 MB a frame against 21.4 MB: [`landed`] says which of those bytes lie
+/// in the upscaler's resources.
+static UPSCALE_AT: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Bytes shaders wrote that were put back into title memory since the last
+/// line: by the upscaler resource's role they lie in, and the others by the
+/// MiB they lie in.
+#[allow(clippy::type_complexity)]
+static LANDED: Mutex<Option<(HashMap<&'static str, u64>, HashMap<u64, u64>)>> = Mutex::new(None);
+
+/// The title's upscale dispatch names `resources` (in
+/// `crate::streamline::Upscale`'s order).
+pub(crate) fn upscale_resources(resources: &[(crate::object::This, u32); 7]) {
+    const ROLES: [&str; 7] = ["colour", "depth", "motion vectors", "exposure", "reactive mask", "transparency", "output"];
+    let mut at = Vec::new();
+    for (role, (resource, _)) in ROLES.iter().zip(resources) {
+        let Some((data, desc)) = crate::resource::texture_memory(*resource) else { continue };
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+        if !data.is_null() && bytes > 0 {
+            at.push((*role, data as u64, bytes));
+        }
+    }
+    let mut now = UPSCALE_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if *now != at {
+        tracing::info!(
+            resources = ?at.iter().map(|(role, at, bytes)| format!("{role} {at:#x}+{bytes:#x}")).collect::<Vec<_>>(),
+            "copied-back bytes are told apart by these: the upscaler's resources in title memory"
+        );
+        *now = at;
+    }
+}
+
+/// `written` of the `len` bytes at title address `src` were put back into
+/// title memory (each of the copy-back paths, through [`compared`]). A
+/// range across a resource's edge is shared out by its length.
+fn landed(src: u64, len: u64, written: u64) {
+    if written == 0 || len == 0 {
+        return;
+    }
+    let at = UPSCALE_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut map = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let (roles, blocks) = map.get_or_insert_with(Default::default);
+    let mut left = written;
+    for (role, start, bytes) in at {
+        let overlap = (src + len).min(start + bytes).saturating_sub(src.max(start));
+        if overlap > 0 {
+            let share = (u128::from(written) * u128::from(overlap) / u128::from(len)) as u64;
+            *roles.entry(role).or_insert(0) += share;
+            left = left.saturating_sub(share);
+        }
+    }
+    if left > 0 {
+        *blocks.entry(src >> 20).or_insert(0) += left;
+    }
 }
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
@@ -1523,6 +1587,24 @@ pub(crate) fn log(frames: f64) {
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
+    // Of the bytes put back: inside the upscaler's resources, and where else.
+    if let Some((roles, blocks)) = LANDED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut roles: Vec<_> = roles.into_iter().collect();
+        roles.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
+        let mut blocks: Vec<_> = blocks.into_iter().collect();
+        blocks.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
+        let elsewhere: u64 = blocks.iter().map(|b| b.1).sum();
+        tracing::info!(
+            "  put back into title memory per frame: {}; {:.2} MB elsewhere, the most in the MiB at {}",
+            if roles.is_empty() {
+                "nothing in the upscaler's resources".to_owned()
+            } else {
+                roles.iter().map(|(role, b)| format!("{:.2} MB in its {role}", *b as f64 / 1e6 / frames)).collect::<Vec<_>>().join(", ")
+            },
+            elsewhere as f64 / 1e6 / frames,
+            blocks.iter().take(6).map(|(mib, b)| format!("{:#x} {:.2} MB", mib << 20, *b as f64 / 1e6 / frames)).collect::<Vec<_>>().join(", ")
+        );
+    }
     for ((src, len), (n, written)) in compared.into_iter().take(8) {
         tracing::info!(
             "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back",

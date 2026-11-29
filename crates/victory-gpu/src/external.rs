@@ -54,6 +54,82 @@ impl Recording<'_> {
 /// The producer recorded its output on the host's command list.
 pub fn output_written(resource: This) {
     crate::texture::host_written(resource);
+    // Run 177 (DLSS darker than the title's FidelityFX): whether the output
+    // is a view the title placed over another texture the host writes, in
+    // which case what the title reads through that one never gets DLSS's
+    // picture.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            resource = ?resource,
+            memory = ?crate::resource::texture_memory(resource).map(|(at, _)| at),
+            placed = crate::resource::is_placed(resource),
+            alias_of = ?crate::resource::alias_of(resource),
+            "the host's upscaling wrote the title's output: its place, and whether it is a view of another texture"
+        );
+    });
+}
+
+std::thread_local! {
+    /// Inside [`upscaler_calls`] on this thread.
+    static IN_UPSCALER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The title memory of buffers the title's upscaler made in its own calls
+/// ([`upscaler_calls`]): start and length.
+static UPSCALER_OWN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Runs `f`, a call into the title's own upscaler (its FidelityFX DLL's
+/// context creation or upscaling): the buffers made meanwhile on this
+/// thread are its own ([`upscaler_own`]). Resources are made on the
+/// calling thread, as the title's calls are.
+pub fn upscaler_calls<R>(f: impl FnOnce() -> R) -> R {
+    let was = IN_UPSCALER.with(|c| c.replace(true));
+    let out = f();
+    IN_UPSCALER.with(|c| c.set(was));
+    out
+}
+
+/// A buffer of `len` bytes at title address `start` was made
+/// (`crate::resource`): noted if the upscaler made it.
+pub(crate) fn buffer_made(start: u64, len: u64) {
+    if len == 0 || !IN_UPSCALER.with(std::cell::Cell::get) {
+        return;
+    }
+    let mut own = UPSCALER_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !own.contains(&(start, len)) {
+        own.push((start, len));
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "a buffer the title's upscaler made in its own calls: what its shaders write there stays on the card (VICTORY_DLSS_FSR_TOO)"
+        );
+    }
+}
+
+/// The buffer at `start` was released: its memory may be another's now.
+pub(crate) fn buffer_gone(start: u64) {
+    let mut own = UPSCALER_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !own.is_empty() {
+        own.retain(|&(s, _)| s != start);
+    }
+}
+
+/// Whether the `len` bytes at `start` lie in a buffer the title's upscaler
+/// made, while its writes are to stay on the card
+/// (`crate::streamline::fsr_own_on_card`). Run 179d (DLSS with the title's
+/// FidelityFX too, `VICTORY_DLSS_FSR_TOO`): one such buffer, 21,045,760
+/// bytes, was landed in title memory every frame (21.5 MB a frame copied
+/// back; the guards lock waited 34.9 ms a frame against 8-10, the relay's
+/// landing 29.1 ms against 15-19) at 12-13 fps. No CPU code of the title
+/// reads it (`[readtrap-1129]`, runs 131 and 135), and with it left on the
+/// card by its size (`VICTORY_NO_BACK_LEN`, 134-136, 155) the shots matched
+/// and the frame was 2.4-3.1 ms shorter.
+pub(crate) fn upscaler_own(start: u64, len: u64) -> bool {
+    let own = UPSCALER_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    !own.is_empty()
+        && crate::streamline::fsr_own_on_card()
+        && own.iter().any(|&(s, l)| start >= s && start + len <= s + l)
 }
 
 /// Settle submitted title work before releasing a provider's private GPU resources.

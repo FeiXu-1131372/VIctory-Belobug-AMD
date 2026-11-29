@@ -2555,6 +2555,40 @@ test AMD.
   so the 21 MB buffer no CPU code reads (`[readtrap-1129]`) is very likely FSR's output or history [guess]. The
   title's bytes under flights' writes rose to about 4 ms a frame from 1.3-2.1 (opus-memory's reading of 176), not
   yet explained.
+- **Run 177 darker, 178 right** (e10c0cb, warm; 177 with DLSS and frame generation, 178 without either, loading the
+  library 177 stored). 177's bunk room was dark overall, the player's hair black, the other inmate's arms and face
+  black and her skin lit red by the lamps alone; 176r's room was darker than 175d's too, its hair right. 178 was bright
+  and right but for two small dark marks. Ruled out on paper (opus-researcher):
+  - *Static-sampler places*: 178 loaded 177's whole library without the old wrong-sampler faults, and within 177 every
+    root signature was on the list and made first (`new_static_sampler_roots=0`). Streamline is given the device 50 ms
+    before the prelude runs; making the prelude first is hardening, not this fix.
+  - *DLSS's exposure*: it is given the title's own FidelityFX flags (0x29: HDR, inverted depth, auto exposure) and
+    pre-exposure 1.0, and its exposure conditions its history only; a wrong one shows as ghosting, not a darker room.
+  - *DLSS's output in title memory*: the title's FidelityFX leaves its output in the host's texture as DLSS does (only
+    the kinds in `VICTORY_TEXTURE_BACK` are put back into title memory), so 178 does not differ there.
+
+  What does differ: the 20 MB a frame of buffers FidelityFX's own passes write, which do not run under DLSS. A room lit
+  mostly by indirect light going dark fits the title reading something FidelityFX makes beside the picture [guess].
+  `VICTORY_DLSS_FSR_TOO` (on with DLSS alone) runs the title's FidelityFX too and has DLSS write the picture over its
+  output: bright and right with it, dark without, says the title reads it. Diagnostics builds name where copied-back
+  bytes lie ("put back into title memory per frame: ... in its output, ... elsewhere, the most in the MiB at ..."),
+  against the upscaler's resources logged at each change; the relay's own merge was not named before (178's "0
+  ranges"). The placed-view check (`placed_in_host_written`) now also looks at views made before the host's first
+  write, and the output's own place and alias are logged once.
+- **Run 179d** (e10c0cb with the above, DLSS alone, `VICTORY_DLSS_FSR_TOO` unset, so on): the bunk room bright, hair and
+  skin right, so the title reads something its FidelityFX makes beside the picture. But 12-13 fps (81-83 ms at about
+  4,700 draws, against 52-54 for 178 and 43-49 for 179c, DLSS alone, all just after loading). The diagnostics: nothing
+  copied back lay in the upscaler's resources (colour, depth, motion vectors and output, all in the title's 0x9...
+  memory, the output not a placed view); all 21.4 MB lay in one buffer at 0x29272920000 of 21,045,760 bytes, the copy
+  `[readtrap-1129]` found no CPU code reads. Against 178, which lands the same buffer, the title threads' write faults
+  waited 34.9 ms a frame for the guards lock (8-10) and the relay's landing took 29.1 ms (15-19). Now buffers the
+  title's FidelityFX makes in its own calls (context creation, configure, query, upscaling; resources are made on
+  the calling thread) keep their shaders' writes on the card, as `VICTORY_NO_BACK_LEN` did for this one by its size
+  (134-136 and 155: shots matched, 2.4-3.1 ms a frame less). `VICTORY_DLSS_FSR_TOO=2` lands them as 179d did.
+- **Run 179e** (the above, DLSS alone, FSR's own buffers on the card): the bunk room bright, hair and skin right
+  (shots at the window, the walk, the room and two faces). Copied back 0.5-1.0 MB a frame (21.5 in 179d). 14.3-20.6
+  fps, mean 17.6 over 9 readings just after loading (179d: 12-13). Not a clean figure: another agent's build ran
+  beside it, so the fps is a floor.
 - **Next.** A clean pair on one build (DLSS on and off, frame generation off), if the 2-3 fps is wanted as a figure.
 
 ## Measured and not worth it

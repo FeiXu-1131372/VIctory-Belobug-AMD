@@ -725,8 +725,55 @@ pub fn serving() -> bool {
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
+pub use crate::external::upscaler_calls;
+
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
+}
+
+/// Whether the title's own FidelityFX upscaling runs too when DLSS takes
+/// it, before DLSS writes the picture over its output
+/// (`VICTORY_DLSS_FSR_TOO`): what FidelityFX writes beside the picture is
+/// then there for the title as without DLSS. Runs 176r and 177 (DLSS) were
+/// darker than 178 (the title's FidelityFX), with black hair and skin in a
+/// room lit by its indirect light, and copied back 1.1 MB a frame of what
+/// shaders wrote against 21.4 MB: whether the title reads something of
+/// FidelityFX's is what this tells. It costs FidelityFX's own time.
+/// `=1` on, `=0` off; unset: on with DLSS alone, off with frame generation
+/// (the title stopped on a check with its own FidelityFX beside frame
+/// generation, foxhound's issues #272, #308, #331). With it on, what
+/// FidelityFX's shaders write into the buffers it made itself stays on the
+/// card (`crate::external::upscaler_own`; run 179d landed one of 21 MB on
+/// the CPU every frame, at 12-13 fps); `=2` lands them as before (179d).
+pub fn fsr_too() -> bool {
+    fsr_too_mode().0
+}
+
+/// With [`fsr_too`], whether FidelityFX's own buffers keep their shaders'
+/// writes on the card (`VICTORY_DLSS_FSR_TOO` other than `2`).
+pub(crate) fn fsr_own_on_card() -> bool {
+    fsr_too_mode().1
+}
+
+/// [`fsr_too`] and [`fsr_own_on_card`].
+fn fsr_too_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_DLSS_FSR_TOO").ok().as_deref().map(str::trim) {
+            Some("1") => (true, true),
+            Some("2") => (true, false),
+            Some("0") => (false, false),
+            _ => (PLAN.get().is_some_and(|p| !p.framegen), true),
+        };
+        if upscaling() {
+            tracing::info!(
+                on = mode.0,
+                own_buffers_on_card = mode.0 && mode.1,
+                "DLSS: the title's own FidelityFX upscaling runs too, DLSS writing the picture over its output (VICTORY_DLSS_FSR_TOO)"
+            );
+        }
+        (mode.0, mode.0 && mode.1)
+    })
 }
 
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
@@ -946,6 +993,8 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::upscale_resources(&up.resources);
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).

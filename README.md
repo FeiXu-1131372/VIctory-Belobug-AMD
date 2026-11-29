@@ -88,6 +88,7 @@ loaded without these switches, nor on a card that is not NVIDIA's.
 | `VICTORY_DLSS_PRESET` | DLSS's preset: `default`, `e`, `f`, `j`, `k`, `l` or `m` |
 | `VICTORY_DLSS_JITTER`, `VICTORY_DLSS_MV` | `x,y` multipliers for the jitter and the motion vectors, if a picture needs a sign flipped |
 | `VICTORY_DLSS_REACTIVE=0` | The title's reactive mask is not given to DLSS |
+| `VICTORY_DLSS_FSR_TOO` | The title's own FidelityFX upscaling runs too, and DLSS writes the picture over its output, so what FidelityFX makes beside the picture is still there (DLSS runs were darker, with black hair and skin indoors). What its shaders write into the buffers it made itself stays on the card (no CPU code reads them). Unset: on with DLSS alone, off with frame generation; `0` off, `1` on, `2` on with those buffers copied back as before. Costs FidelityFX's own time |
 | `VICTORY_FRAMEGEN_HUDLESS=0` | Series X only: no copy of the frame without the interface is given to frame generation (Series S has the interface as a plane of its own) |
 | `VICTORY_STREAMLINE_LOG=<folder>` | Streamline's own verbose log in that folder |
 | `VICTORY_STREAMLINE_PRESENT=1` | With DLSS alone, our swap chain is Streamline's proxy, so it sees the presents |

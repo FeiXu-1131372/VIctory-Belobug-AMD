@@ -3976,14 +3976,15 @@ impl Shadow {
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
-        // A copy of a size named in `VICTORY_NO_BACK_LEN`: the same.
-        if self.card.is_some() && no_back_len(self.len) {
+        // A copy of a size named in `VICTORY_NO_BACK_LEN`, or of a buffer the
+        // title's upscaler made (`crate::external::upscaler_own`): the same.
+        if self.card.is_some() && (no_back_len(self.len) || crate::external::upscaler_own(self.start, self.len)) {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     start = format_args!("{:#x}", self.start),
                     len = self.len,
-                    "what shaders write in a copy stays on the card (VICTORY_NO_BACK_LEN; said once)"
+                    "what shaders write in a copy stays on the card (VICTORY_NO_BACK_LEN, or the upscaler's own buffer; said once)"
                 );
             }
             self.written.store(true, Ordering::Relaxed);
